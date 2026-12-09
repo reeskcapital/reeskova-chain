@@ -60,6 +60,7 @@ enum ConsensusRole {
         pull: bool,
         fault: bool,
         audit: bool,
+        batch: bool,
     },
 }
 
@@ -103,6 +104,7 @@ struct Duty {
     pull: bool,
     fault: bool,
     audit: bool,
+    batch: bool,
     sync_started: AtomicBool,
     sync_next: AtomicU64,
     sync_peers: Mutex<Vec<PeerId>>,
@@ -262,6 +264,7 @@ async fn run(config: Config) -> Result<(), String> {
             pull,
             fault,
             audit,
+            batch,
         } => Some(open_produce(
             &config,
             ProduceOpts {
@@ -271,6 +274,7 @@ async fn run(config: Config) -> Result<(), String> {
                 pull,
                 fault,
                 audit,
+                batch,
             },
         )?),
         _ => None,
@@ -611,13 +615,23 @@ fn bootstrap_peers(value: Option<&str>) -> Result<Vec<BootstrapPeer>, String> {
     let Some(value) = value else {
         return Ok(Vec::new());
     };
-    let address = value
-        .parse::<Multiaddr>()
-        .map_err(|_| P2pError::InvalidAddress.to_string())?;
-    let peer_id = rsc_p2p::discovery::peer_id_from_multiaddr(&address)
-        .ok_or_else(|| P2pError::InvalidAddress.to_string())?;
-    let peer = BootstrapPeer::new(peer_id, vec![address]).map_err(|err| err.to_string())?;
-    Ok(vec![peer])
+    let mut peers = Vec::new();
+    for part in value.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(P2pError::InvalidAddress.to_string());
+        }
+        let address = part
+            .parse::<Multiaddr>()
+            .map_err(|_| P2pError::InvalidAddress.to_string())?;
+        let peer_id = rsc_p2p::discovery::peer_id_from_multiaddr(&address)
+            .ok_or_else(|| P2pError::InvalidAddress.to_string())?;
+        peers.push(BootstrapPeer::new(peer_id, vec![address]).map_err(|err| err.to_string())?);
+    }
+    if peers.is_empty() {
+        return Err(P2pError::InvalidAddress.to_string());
+    }
+    Ok(peers)
 }
 
 async fn wait_listen(network: &mut RscNetwork) -> Result<Multiaddr, String> {
@@ -840,40 +854,43 @@ fn named_role(role: &str) -> Result<ConsensusRole, String> {
         return parse_index(index).map(ConsensusRole::Vote);
     }
     if let Some(role) = role.strip_prefix("produce-") {
-        return parse_index(role).map(|index| produce_role(index, true, 1, false, false, false));
+        return parse_index(role).map(|index| produce_role(index, true, 1, false, false, false, false));
     }
     if let Some(role) = role.strip_prefix("shadow-") {
-        return parse_index(role).map(|index| produce_role(index, false, 1, false, false, false));
+        return parse_index(role).map(|index| produce_role(index, false, 1, false, false, false, false));
     }
     if let Some(role) = role.strip_prefix("sync-") {
-        return parse_index(role).map(|index| produce_role(index, true, 2, false, false, false));
+        return parse_index(role).map(|index| produce_role(index, true, 2, false, false, false, false));
     }
     if let Some(role) = role.strip_prefix("catch-") {
-        return parse_index(role).map(|index| produce_role(index, true, 3, false, false, false));
+        return parse_index(role).map(|index| produce_role(index, true, 3, false, false, false, false));
     }
     if let Some(role) = role.strip_prefix("devnet-") {
-        return parse_index(role).map(|index| produce_role(index, true, 4, false, false, false));
+        return parse_index(role).map(|index| produce_role(index, true, 4, false, false, false, false));
     }
     if let Some(role) = role.strip_prefix("stress-") {
-        return parse_index(role).map(|index| produce_role(index, true, 48, false, false, false));
+        return parse_index(role).map(|index| produce_role(index, true, 48, false, false, false, false));
     }
     if role == "foreign" {
         return Ok(ConsensusRole::Foreign);
     }
     if role == "behind" {
-        return Ok(produce_role(3, false, 0, true, false, false));
+        return Ok(produce_role(3, false, 0, true, false, false, false));
+    }
+    if role == "batch" {
+        return Ok(produce_role(3, false, 0, true, false, false, true));
     }
     if role == "probe" {
-        return Ok(produce_role(1, false, 0, true, false, true));
+        return Ok(produce_role(1, false, 0, true, false, true, false));
     }
     if role == "gap" {
-        return Ok(produce_role(2, false, 0, false, true, false));
+        return Ok(produce_role(2, false, 0, false, true, false, false));
     }
     if role == "audit" {
-        return Ok(produce_role(0, false, 0, true, false, true));
+        return Ok(produce_role(0, false, 0, true, false, true, false));
     }
     if role == "fault" {
-        return Ok(produce_role(0, false, 0, false, true, false));
+        return Ok(produce_role(0, false, 0, false, true, false, false));
     }
     Err("consensus inválido".into())
 }
@@ -885,6 +902,7 @@ fn produce_role(
     pull: bool,
     fault: bool,
     audit: bool,
+    batch: bool,
 ) -> ConsensusRole {
     ConsensusRole::Produce {
         index,
@@ -893,6 +911,7 @@ fn produce_role(
         pull,
         fault,
         audit,
+        batch,
     }
 }
 
@@ -996,6 +1015,7 @@ fn pack_duty(
         pull: false,
         fault: false,
         audit: false,
+        batch: false,
         sync_started: AtomicBool::new(false),
         sync_next: AtomicU64::new(1),
         sync_peers: Mutex::new(Vec::new()),
@@ -1824,131 +1844,19 @@ fn report_optional(handle: &NetworkHandle, message_id: Option<Vec<u8>>, acceptan
 }
 
 fn encode_vote_frame(vote: &Vote) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32 + 64 + 57);
-    out.extend_from_slice(&vote.validator.0);
-    out.extend_from_slice(&vote.signature.0);
-    out.extend_from_slice(&vote_bytes(vote));
-    out
+    rsc_p2p::encode_vote_frame(vote)
 }
 
 fn decode_vote_frame(bytes: &[u8]) -> Result<Vote, ()> {
-    if bytes.len() != 32 + 64 + 57 {
-        return Err(());
-    }
-    let validator = AccountId(bytes[0..32].try_into().map_err(|_| ())?);
-    let signature = Signature(bytes[32..96].try_into().map_err(|_| ())?);
-    let message = &bytes[96..];
-    let phase = match message[0] {
-        0 => VotePhase::Prepare,
-        1 => VotePhase::PreCommit,
-        2 => VotePhase::Commit,
-        _ => return Err(()),
-    };
-    let epoch = u64::from_le_bytes(message[1..9].try_into().map_err(|_| ())?);
-    let height = u64::from_le_bytes(message[9..17].try_into().map_err(|_| ())?);
-    let view = u64::from_le_bytes(message[17..25].try_into().map_err(|_| ())?);
-    let block_hash = rsc_core::BlockHash(Hash(message[25..57].try_into().map_err(|_| ())?));
-    let vote = Vote {
-        validator,
-        epoch,
-        height,
-        view,
-        block_hash,
-        phase,
-        signature,
-    };
-    if vote_bytes(&vote) != message {
-        return Err(());
-    }
-    Ok(vote)
+    rsc_p2p::decode_vote_frame(bytes)
 }
 
 fn encode_qc_frame(qc: &QuorumCertificate) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&qc.block_hash.0 .0);
-    body.extend_from_slice(&qc.height.to_le_bytes());
-    body.extend_from_slice(&qc.view.to_le_bytes());
-    body.extend_from_slice(&qc.epoch.to_le_bytes());
-    body.push(match qc.phase {
-        VotePhase::Prepare => 0,
-        VotePhase::PreCommit => 1,
-        VotePhase::Commit => 2,
-    });
-    body.extend_from_slice(&qc.voting_power.to_le_bytes());
-    let Ok(voters) = u32::try_from(qc.voters.len()) else {
-        return Vec::new();
-    };
-    body.extend_from_slice(&voters.to_le_bytes());
-    for (id, power) in &qc.voters {
-        body.extend_from_slice(&id.0);
-        body.extend_from_slice(&power.to_le_bytes());
-    }
-    let signatures = qc.signatures.to_bytes();
-    let Ok(sig_len) = u32::try_from(signatures.len()) else {
-        return Vec::new();
-    };
-    body.extend_from_slice(&sig_len.to_le_bytes());
-    body.extend_from_slice(&signatures);
-    let Ok(len) = u32::try_from(body.len()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::with_capacity(4 + body.len());
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&body);
-    out
+    rsc_p2p::encode_qc_frame(qc).unwrap_or_default()
 }
 
 fn decode_qc_frame(bytes: &[u8]) -> Result<QuorumCertificate, ()> {
-    if bytes.len() < 4 {
-        return Err(());
-    }
-    let len = u32::from_le_bytes(bytes[0..4].try_into().map_err(|_| ())?) as usize;
-    if bytes.len() != 4 + len {
-        return Err(());
-    }
-    let mut body = &bytes[4..];
-    let block_hash = rsc_core::BlockHash(Hash(read_array(&mut body)?));
-    let height = u64::from_le_bytes(read_array(&mut body)?);
-    let view = u64::from_le_bytes(read_array(&mut body)?);
-    let epoch = u64::from_le_bytes(read_array(&mut body)?);
-    let phase = match read_array::<1>(&mut body)?[0] {
-        0 => VotePhase::Prepare,
-        1 => VotePhase::PreCommit,
-        2 => VotePhase::Commit,
-        _ => return Err(()),
-    };
-    let voting_power = u128::from_le_bytes(read_array(&mut body)?);
-    let voters_n = u32::from_le_bytes(read_array(&mut body)?) as usize;
-    let mut voters = Vec::with_capacity(voters_n);
-    for _ in 0..voters_n {
-        let id = AccountId(read_array(&mut body)?);
-        let power = u128::from_le_bytes(read_array(&mut body)?);
-        voters.push((id, power));
-    }
-    let sig_len = u32::from_le_bytes(read_array(&mut body)?) as usize;
-    if body.len() != sig_len {
-        return Err(());
-    }
-    let signatures = rsc_crypto::SignatureBundle::from_bytes(body).map_err(|_| ())?;
-    Ok(QuorumCertificate {
-        block_hash,
-        height,
-        view,
-        phase,
-        epoch,
-        voters,
-        voting_power,
-        signatures,
-    })
-}
-
-fn read_array<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], ()> {
-    if bytes.len() < N {
-        return Err(());
-    }
-    let (head, tail) = bytes.split_at(N);
-    *bytes = tail;
-    head.try_into().map_err(|_| ())
+    rsc_p2p::decode_qc_frame(bytes)
 }
 
 fn vote_phase_name(phase: VotePhase) -> &'static str {
@@ -2007,6 +1915,7 @@ struct ProduceOpts {
     pull: bool,
     fault: bool,
     audit: bool,
+    batch: bool,
 }
 
 fn open_produce(config: &Config, opts: ProduceOpts) -> Result<(Arc<LiveChain>, Arc<Duty>), String> {
@@ -2104,6 +2013,7 @@ fn open_produce(config: &Config, opts: ProduceOpts) -> Result<(Arc<LiveChain>, A
         pull: opts.pull,
         fault: opts.fault,
         audit: opts.audit,
+        batch: opts.batch,
         sync_started: AtomicBool::new(false),
         sync_next: AtomicU64::new(1),
         sync_peers: Mutex::new(Vec::new()),
@@ -2565,10 +2475,15 @@ fn request_height(duty: &Duty, handle: &NetworkHandle, peer: PeerId, height: u64
     }
     duty.sync_next.store(height, Ordering::Relaxed);
     say(&format!("sync-request {height}"));
-    if handle
-        .request(peer, RscRequest::GetBlockByHeight { height })
-        .is_err()
-    {
+    let request = if duty.batch {
+        RscRequest::GetBlockRange {
+            start: height,
+            end: height.saturating_add(7),
+        }
+    } else {
+        RscRequest::GetBlockByHeight { height }
+    };
+    if handle.request(peer, request).is_err() {
         say("sync-failed");
     }
 }
@@ -2870,17 +2785,31 @@ fn take_sync(duty: &Arc<Duty>, handle: &NetworkHandle, peer: PeerId, response: R
                 }
                 return;
             }
-            let walked = rsc_p2p::apply_in_order(&payloads, |bytes| {
-                accept_synced_block(duty, bytes)
+            let Ok((parent, header)) = canonical_header(duty) else {
+                say("sync-rejected invalid encoding");
+                return;
+            };
+            let expected = header.height.0.saturating_add(1);
+            let progress = rsc_p2p::apply_linked_range(&payloads, expected, parent, |block| {
+                let bytes = encode_block(block).map_err(|_| SyncStop::Reject("invalid encoding".into()))?;
+                accept_synced_block(duty, &bytes).map(|_| ())
             });
-            match walked {
-                Ok(steps) => {
-                    if let Some(next) = steps.into_iter().flatten().last() {
-                        request_height(duty, handle, peer, next);
+            if progress.applied > 1 {
+                say(&format!("sync-batch {}", progress.applied));
+            }
+            match progress.stop {
+                None => request_height(duty, handle, peer, progress.next_height),
+                Some(rsc_p2p::RangeFault::Empty) => say("sync-rejected invalid encoding"),
+                Some(rsc_p2p::RangeFault::Rejected(err)) => {
+                    say(&format!("sync-rejected {err}"));
+                    if duty.audit {
+                        audit_next(duty, handle, peer);
                     }
                 }
-                Err(SyncStop::AuditHold) => say("sync-rejected invalid block"),
-                Err(SyncStop::Reject(err)) => {
+                Some(rsc_p2p::RangeFault::Step(SyncStop::AuditHold)) => {
+                    say("sync-rejected invalid block")
+                }
+                Some(rsc_p2p::RangeFault::Step(SyncStop::Reject(err))) => {
                     say(&format!("sync-rejected {err}"));
                     if duty.audit {
                         audit_next(duty, handle, peer);

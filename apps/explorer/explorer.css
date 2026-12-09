@@ -155,6 +155,18 @@ tr:hover td { background: rgba(224, 168, 74, 0.05); }
 .error { background: #3a221d; color: var(--bad); }
 .ok { color: var(--ok); }
 
+main label { display: block; margin: 0 12px; }
+main input {
+  width: min(720px, 100%);
+  margin: 4px 0 12px;
+  border: 1px solid var(--line);
+  background: #10110c;
+  color: var(--text);
+  border-radius: 12px;
+  padding: 10px 12px;
+  font: inherit;
+}
+
 .foot {
   color: var(--muted);
   font-size: 13px;

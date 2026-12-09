@@ -42,6 +42,18 @@ fn main() -> ExitCode {
         rate_per_window: 120,
         rate_window: Duration::from_secs(60),
         max_body: 1024 * 1024,
+        registry_url: std::env::var("RSC_REGISTRY_URL")
+            .ok()
+            .filter(|value| !value.is_empty()),
+        expect_network_id: std::env::var("RSC_NETWORK_ID")
+            .ok()
+            .filter(|value| !value.is_empty()),
+        expect_chain_id: std::env::var("RSC_CHAIN_ID")
+            .ok()
+            .and_then(|value| value.parse().ok()),
+        expect_genesis: std::env::var("RSC_GENESIS_HASH")
+            .ok()
+            .filter(|value| !value.is_empty()),
     };
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wallet de prueba · RSC public testnet</title>
+  <link rel="stylesheet" href="/explorer.css?v=2">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <a class="mark" href="/">Reeskova</a>
+      <p class="brand-note" id="network">public testnet</p>
+      <p class="note" id="notice"></p>
+      <a href="/">Explorador</a>
+    </div>
+  </header>
+  <main>
+    <section class="panel">
+      <h2>Cuenta de prueba</h2>
+      <p class="note">Las unidades son de testnet. No se pueden cambiar por dinero.</p>
+      <p><button id="create" type="button">Crear en el nodo</button></p>
+      <label>Cuenta (hex)<br><input id="account" spellcheck="false" autocomplete="off"></label>
+      <label>Clave de firma (hex, solo en este navegador)<br><input id="key" spellcheck="false" autocomplete="off"></label>
+      <p><button id="refresh" type="button">Consultar saldo</button></p>
+      <p id="balance" class="note">Saldo: —</p>
+    </section>
+    <section class="panel">
+      <h2>Enviar</h2>
+      <label>Destino (hex de 32 bytes o rsc…)<br><input id="to" spellcheck="false" autocomplete="off"></label>
+      <label>Importe entero<br><input id="amount" inputmode="numeric" value="1"></label>
+      <p><button id="send" type="button">Firmar y enviar</button></p>
+      <p id="send-state" class="note">Ninguna transacción en curso.</p>
+    </section>
+  </main>
+  <footer class="foot"><span id="api-note"></span></footer>
+  <script src="/net.js?v=1"></script>
+  <script src="/wallet.js?v=1"></script>
+</body>
+</html>

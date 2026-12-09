@@ -61,6 +61,9 @@ pub async fn dispatch_with_meta(
         "rsc_getValidators" => rsc_get_validators(ctx, params).await,
         "rsc_getFinality" => rsc_get_finality(ctx, params).await,
         "rsc_createWallet" => rsc_create_wallet(ctx, params).await,
+        "rsc_getNodeLink" => rsc_get_node_link(ctx, params).await,
+        "rsc_createNodeLink" => rsc_create_node_link(ctx, params).await,
+        "rsc_linkNodeWallet" => rsc_link_node_wallet(ctx, params).await,
         "rsc_createNamedWallet" => rsc_create_named_wallet(ctx, params).await,
         "rsc_openWallet" => rsc_open_wallet(ctx, params).await,
         "rsc_lookupName" => rsc_lookup_name(ctx, params).await,
@@ -149,6 +152,59 @@ async fn rsc_open_wallet(ctx: &RpcContext, params: Option<&Value>) -> Result<Val
     serde_json::to_value(wallet).map_err(|_| RpcError::InternalError)
 }
 
+/// `rsc_getNodeLink` — wallet que cobra por mantener el nodo. Params: `{}`.
+async fn rsc_get_node_link(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    no_params(params)?;
+    let link = ctx.node.node_link().await.map_err(map_service_error)?;
+    serde_json::to_value(link).map_err(|_| RpcError::InternalError)
+}
+
+/// `rsc_createNodeLink` — crea la wallet y liga el nodo. Params: `{}`.
+/// La frase viaja una sola vez.
+async fn rsc_create_node_link(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    no_params(params)?;
+    let link = ctx
+        .node
+        .create_node_link()
+        .await
+        .map_err(map_service_error)?;
+    serde_json::to_value(link).map_err(|_| RpcError::InternalError)
+}
+
+/// `rsc_linkNodeWallet` — conecta una wallet ya existente.
+///
+/// Una sola forma: `{ "seed_phrase" }` o
+/// `{ "address", "public_key", "signature" }`. No devuelve la frase.
+async fn rsc_link_node_wallet(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["seed_phrase", "address", "public_key", "signature"])?;
+    let phrase = map.get("seed_phrase").and_then(|value| value.as_str());
+    let address = map.get("address").and_then(|value| value.as_str());
+    let public_key = map.get("public_key").and_then(|value| value.as_str());
+    let signature = map.get("signature").and_then(|value| value.as_str());
+    let by_phrase = phrase.is_some();
+    let by_proof = address.is_some() || public_key.is_some() || signature.is_some();
+    if by_phrase == by_proof {
+        return Err(RpcError::InvalidParams);
+    }
+    let link = if let Some(phrase) = phrase {
+        ctx.node
+            .link_node_phrase(phrase)
+            .await
+            .map_err(map_service_error)?
+    } else {
+        ctx.node
+            .link_node_proof(
+                address.ok_or(RpcError::InvalidParams)?,
+                public_key.ok_or(RpcError::InvalidParams)?,
+                signature.ok_or(RpcError::InvalidParams)?,
+            )
+            .await
+            .map_err(map_service_error)?
+    };
+    serde_json::to_value(link).map_err(|_| RpcError::InternalError)
+}
+
 /// `rsc_lookupName` — dirección pública del nombre. Params: `{ "name" }`.
 async fn rsc_lookup_name(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
     let map = named_params(params)?;
@@ -175,11 +231,7 @@ async fn rsc_get_rpc_endpoints(
     params: Option<&Value>,
 ) -> Result<Value, RpcError> {
     no_params(params)?;
-    let endpoints = ctx
-        .node
-        .rpc_endpoints()
-        .await
-        .map_err(map_service_error)?;
+    let endpoints = ctx.node.rpc_endpoints().await.map_err(map_service_error)?;
     serde_json::to_value(endpoints).map_err(|_| RpcError::InternalError)
 }
 

@@ -4,6 +4,7 @@
 //! entra si antes se leyó el `rsc_chainId` del primario y el suplente
 //! responde el mismo valor. No se reparte carga entre cadenas distintas.
 
+use crate::route::{self, classify_body, rank_nodes, MethodClass, RoutePolicy};
 use crate::util::sanitize_log;
 use crate::validate::validate_operator_backend;
 use axum::body::Bytes;
@@ -29,12 +30,23 @@ pub struct GatewayConfig {
     pub rate_per_window: u32,
     pub rate_window: Duration,
     pub max_body: usize,
+    /// Si está puesto, un primario caído puede ceder la lectura a un nodo del registro.
+    pub registry_url: Option<String>,
+    pub expect_network_id: Option<String>,
+    pub expect_chain_id: Option<u32>,
+    pub expect_genesis: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Identity {
+    chain_id: String,
+    network_id: String,
 }
 
 struct HealthCache {
     checked: Option<Instant>,
     primary_ok: bool,
-    chain_id: Option<String>,
+    identity: Option<Identity>,
 }
 
 #[derive(Clone)]
@@ -43,6 +55,7 @@ struct Gw {
     client: reqwest::Client,
     health: std::sync::Arc<Mutex<HealthCache>>,
     hits: std::sync::Arc<Mutex<HashMap<String, (Instant, u32)>>>,
+    breaks: std::sync::Arc<Mutex<HashMap<String, (u32, Option<Instant>)>>>,
 }
 
 struct ClientAddr(SocketAddr);
@@ -91,9 +104,10 @@ pub fn router(config: GatewayConfig) -> Result<Router, String> {
         health: std::sync::Arc::new(Mutex::new(HealthCache {
             checked: None,
             primary_ok: false,
-            chain_id: None,
+            identity: None,
         })),
         hits: std::sync::Arc::new(Mutex::new(HashMap::new())),
+        breaks: std::sync::Arc::new(Mutex::new(HashMap::new())),
     };
     Ok(Router::new().fallback(proxy).with_state(state))
 }
@@ -152,7 +166,17 @@ async fn proxy(
     let backend = match kind {
         RouteKind::Rpc => match pick_rpc(&state).await {
             Some(backend) => backend,
-            None => return error(StatusCode::SERVICE_UNAVAILABLE, "backend unavailable"),
+            None => {
+                return forward_registry(
+                    &state,
+                    &path,
+                    parts.uri.query(),
+                    &parts.method,
+                    &parts.headers,
+                    bytes,
+                )
+                .await
+            }
         },
         RouteKind::Mobile => match state.config.mobile_backend.clone() {
             Some(backend) => backend,
@@ -177,7 +201,7 @@ enum RouteKind {
 }
 
 fn route_kind(path: &str) -> Option<RouteKind> {
-    if path == "/rpc" || path == "/health" || path == "/network" || path == "/swap" || path.starts_with("/swap/")
+    if path == "/rpc" || path == "/health" || path == "/peer" || path == "/network" || path == "/swap" || path.starts_with("/swap/")
         || path == "/wallet" || path.starts_with("/wallet/")
     {
         Some(RouteKind::Rpc)
@@ -215,17 +239,20 @@ async fn pick_rpc(state: &Gw) -> Option<String> {
     if !refresh_rpc(state).await {
         return None;
     }
-    let primary_ok = state.health.lock().ok()?.primary_ok;
-    if primary_ok {
+    let (primary_ok, expected) = {
+        let cache = state.health.lock().ok()?;
+        (cache.primary_ok, cache.identity.clone())
+    };
+    if primary_ok && expected.is_some() {
         return state.config.rpc_backends.first().cloned();
     }
-    let expected = state.health.lock().ok()?.chain_id.clone()?;
+    let expected = expected?;
     for backend in state.config.rpc_backends.iter().skip(1) {
         if probe_health(&state.client, backend).await {
-            if fetch_chain_id(&state.client, backend).await.as_deref() == Some(expected.as_str()) {
+            if fetch_identity(&state.client, backend).await.as_ref() == Some(&expected) {
                 return Some(backend.clone());
             }
-            eprintln!("gateway failover rechazado: chain id distinta");
+            eprintln!("gateway failover rechazado: identidad distinta");
         }
     }
     None
@@ -243,26 +270,26 @@ async fn refresh_rpc(state: &Gw) -> bool {
         return state
             .health
             .lock()
-            .map(|cache| cache.primary_ok || (state.config.rpc_backends.len() > 1 && cache.chain_id.is_some()))
+            .map(|cache| cache.primary_ok || (state.config.rpc_backends.len() > 1 && cache.identity.is_some()))
             .unwrap_or(false);
     }
     let Some(primary) = state.config.rpc_backends.first().cloned() else {
         return false;
     };
     let ok = probe_health(&state.client, &primary).await;
-    let chain_id = if ok {
-        fetch_chain_id(&state.client, &primary).await
+    let identity = if ok {
+        fetch_identity(&state.client, &primary).await
     } else {
         None
     };
     if let Ok(mut cache) = state.health.lock() {
-        if chain_id.is_some() {
-            cache.chain_id = chain_id;
+        if identity.is_some() {
+            cache.identity = identity;
         }
-        cache.primary_ok = ok;
+        cache.primary_ok = ok && cache.identity.is_some();
         cache.checked = Some(Instant::now());
-        let failover = state.config.rpc_backends.len() > 1 && cache.chain_id.is_some();
-        return ok || failover;
+        let failover = state.config.rpc_backends.len() > 1 && cache.identity.is_some();
+        return cache.primary_ok || failover;
     }
     false
 }
@@ -289,13 +316,13 @@ async fn probe_health(client: &reqwest::Client, backend: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn fetch_chain_id(client: &reqwest::Client, backend: &str) -> Option<String> {
+async fn rpc_result(client: &reqwest::Client, backend: &str, body: &str) -> Option<Value> {
     let url = format!("{}/rpc", backend.trim_end_matches('/'));
     let response = client
         .post(url)
         .header("content-type", "application/json")
         .header("x-rsc-gateway", "1")
-        .body(r#"{"jsonrpc":"2.0","id":1,"method":"rsc_chainId","params":[]}"#)
+        .body(body.to_owned())
         .send()
         .await
         .ok()?;
@@ -304,7 +331,158 @@ async fn fetch_chain_id(client: &reqwest::Client, backend: &str) -> Option<Strin
     }
     let bytes = response.bytes().await.ok()?;
     let value: Value = serde_json::from_slice(&bytes).ok()?;
-    value.get("result")?.as_str().map(str::to_string)
+    if value.get("error").is_some() {
+        return None;
+    }
+    Some(value.get("result")?.clone())
+}
+
+/// Acepta el backend solo si `rsc_chainId` y `rsc_getNodeInfo` coinciden.
+async fn fetch_identity(client: &reqwest::Client, backend: &str) -> Option<Identity> {
+    let chain = rpc_result(
+        client,
+        backend,
+        r#"{"jsonrpc":"2.0","id":1,"method":"rsc_chainId","params":{}}"#,
+    )
+    .await?
+    .as_str()?
+    .to_owned();
+    let info = rpc_result(
+        client,
+        backend,
+        r#"{"jsonrpc":"2.0","id":1,"method":"rsc_getNodeInfo","params":{}}"#,
+    )
+    .await?;
+    let network_id = info.get("network_id")?.as_str()?.to_owned();
+    let info_chain = info.get("chain_id")?.as_str()?;
+    if chain.is_empty() || network_id.is_empty() || info_chain != chain {
+        return None;
+    }
+    Some(Identity {
+        chain_id: chain,
+        network_id,
+    })
+}
+
+async fn forward_registry(
+    state: &Gw,
+    path: &str,
+    query: Option<&str>,
+    method: &Method,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response {
+    if query_rejected(query) {
+        return error(StatusCode::BAD_REQUEST, "invalid request");
+    }
+    let Some(registry) = state.config.registry_url.clone() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "backend unavailable");
+    };
+    let class = classify_body(&body);
+    if class == MethodClass::Local {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "backend unavailable");
+    }
+    let Some((network, chain, genesis)) = expected_directory(state) else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "backend unavailable");
+    };
+    let Ok(nodes) = route::load_registry(&state.client, &registry, &network, chain).await else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "backend unavailable");
+    };
+    let policy = RoutePolicy {
+        network_id: network.clone(),
+        chain_id: chain,
+        genesis_hash: genesis,
+        class,
+        min_height: 1,
+        min_finalized: 0,
+    };
+    let ranked = rank_nodes(&nodes, &policy);
+    let limit = if class == MethodClass::Submit { 2 } else { 3 };
+    let mut tried = 0u32;
+    for node in ranked {
+        if tried >= limit {
+            break;
+        }
+        let Some(url) = node.rpc_public_url.as_deref() else {
+            continue;
+        };
+        let Some(origin) = route::rpc_origin(url) else {
+            continue;
+        };
+        if circuit_open(state, &origin) {
+            continue;
+        }
+        if !probe_health(&state.client, &origin).await {
+            note_fail(state, &origin);
+            continue;
+        }
+        let Some(identity) = fetch_identity(&state.client, &origin).await else {
+            note_fail(state, &origin);
+            continue;
+        };
+        if identity.network_id != network || identity.chain_id != chain.to_string() {
+            eprintln!("gateway registro rechazado: identidad distinta");
+            continue;
+        }
+        tried = tried.saturating_add(1);
+        match forward_transport(state, &origin, path, query, method, headers, body.clone()).await {
+            Ok(response) => {
+                note_ok(state, &origin);
+                return response;
+            }
+            Err(()) => note_fail(state, &origin),
+        }
+    }
+    error(StatusCode::SERVICE_UNAVAILABLE, "backend unavailable")
+}
+
+fn expected_directory(state: &Gw) -> Option<(String, u32, String)> {
+    if let (Some(network), Some(chain)) = (
+        state.config.expect_network_id.clone(),
+        state.config.expect_chain_id,
+    ) {
+        return Some((
+            network,
+            chain,
+            state.config.expect_genesis.clone().unwrap_or_default(),
+        ));
+    }
+    let cache = state.health.lock().ok()?;
+    let identity = cache.identity.clone()?;
+    let chain = identity.chain_id.parse().ok()?;
+    Some((
+        identity.network_id,
+        chain,
+        state.config.expect_genesis.clone().unwrap_or_default(),
+    ))
+}
+
+fn circuit_open(state: &Gw, backend: &str) -> bool {
+    let Ok(guard) = state.breaks.lock() else {
+        return false;
+    };
+    match guard.get(backend) {
+        Some((_, Some(until))) if Instant::now() < *until => true,
+        _ => false,
+    }
+}
+
+fn note_fail(state: &Gw, backend: &str) {
+    let Ok(mut guard) = state.breaks.lock() else {
+        return;
+    };
+    let entry = guard.entry(backend.to_string()).or_insert((0, None));
+    entry.0 = entry.0.saturating_add(1);
+    if entry.0 >= 3 {
+        entry.1 = Some(Instant::now() + Duration::from_secs(15));
+        entry.0 = 0;
+    }
+}
+
+fn note_ok(state: &Gw, backend: &str) {
+    if let Ok(mut guard) = state.breaks.lock() {
+        guard.remove(backend);
+    }
 }
 
 async fn forward(
@@ -316,11 +494,26 @@ async fn forward(
     headers: &HeaderMap,
     body: Bytes,
 ) -> Response {
+    if query_rejected(query) {
+        return error(StatusCode::BAD_REQUEST, "invalid request");
+    }
+    match forward_transport(state, backend, path, query, method, headers, body).await {
+        Ok(response) => response,
+        Err(()) => error(StatusCode::SERVICE_UNAVAILABLE, "backend unavailable"),
+    }
+}
+
+async fn forward_transport(
+    state: &Gw,
+    backend: &str,
+    path: &str,
+    query: Option<&str>,
+    method: &Method,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Result<Response, ()> {
     let mut url = format!("{}{}", backend.trim_end_matches('/'), path);
     if let Some(query) = query {
-        if query.contains("token=") || query.contains("://") {
-            return error(StatusCode::BAD_REQUEST, "invalid request");
-        }
         url.push('?');
         url.push_str(query);
     }
@@ -353,19 +546,23 @@ async fn forward(
                             out.headers_mut().insert(axum::http::header::CONTENT_TYPE, value);
                         }
                     }
-                    out
+                    Ok(out)
                 }
                 Err(_) => {
                     eprintln!("gateway upstream error {}", sanitize_log(backend));
-                    error(StatusCode::SERVICE_UNAVAILABLE, "backend unavailable")
+                    Err(())
                 }
             }
         }
         Err(_) => {
             eprintln!("gateway upstream unavailable {}", sanitize_log(backend));
-            error(StatusCode::SERVICE_UNAVAILABLE, "backend unavailable")
+            Err(())
         }
     }
+}
+
+fn query_rejected(query: Option<&str>) -> bool {
+    query.is_some_and(|query| query.contains("token=") || query.contains("://"))
 }
 
 fn blocks_admin_method(body: &[u8]) -> bool {
@@ -428,7 +625,7 @@ mod tests {
         addr
     }
 
-    fn rpc_app(chain: &'static str, fail_health_after: u32) -> Router {
+    fn rpc_app(chain: &'static str, network: &'static str, fail_health_after: u32) -> Router {
         let hits = std::sync::Arc::new(AtomicU32::new(0));
         let hits_health = std::sync::Arc::clone(&hits);
         Router::new()
@@ -449,7 +646,14 @@ mod tests {
             .route(
                 "/rpc",
                 post(move |body: Bytes| async move {
-                    if body.windows(11).any(|window| window == b"rsc_chainId") {
+                    if body.windows(15).any(|window| window == b"rsc_getNodeInfo") {
+                        Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": { "chain_id": chain, "network_id": network }
+                        }))
+                        .into_response()
+                    } else if body.windows(11).any(|window| window == b"rsc_chainId") {
                         Json(json!({"jsonrpc":"2.0","id":1,"result": chain})).into_response()
                     } else if body.windows(9).any(|window| window == b"rsc_admin") {
                         Json(json!({"jsonrpc":"2.0","id":1,"result":"should-not-pass"})).into_response()
@@ -467,7 +671,7 @@ mod tests {
 
     #[tokio::test]
     async fn proxies_json_rpc_unchanged_and_blocks_admin_and_loops() {
-        let backend = serve_app(rpc_app("3", 0)).await;
+        let backend = serve_app(rpc_app("3", "rsc-public", 0)).await;
         let gateway = serve_app(
             router(GatewayConfig {
                 rpc_backends: vec![format!("http://{backend}")],
@@ -478,6 +682,10 @@ mod tests {
                 rate_per_window: 20,
                 rate_window: Duration::from_secs(60),
                 max_body: 1024 * 1024,
+                registry_url: None,
+                expect_network_id: None,
+                expect_chain_id: None,
+                expect_genesis: None,
             })
             .unwrap(),
         )
@@ -525,8 +733,8 @@ mod tests {
 
     #[tokio::test]
     async fn unhealthy_primary_fails_over_only_with_same_chain() {
-        let primary = serve_app(rpc_app("3", 1)).await;
-        let same = serve_app(rpc_app("3", 0)).await;
+        let primary = serve_app(rpc_app("3", "rsc-public", 1)).await;
+        let same = serve_app(rpc_app("3", "rsc-public", 0)).await;
         let gateway = serve_app(
             router(GatewayConfig {
                 rpc_backends: vec![format!("http://{primary}"), format!("http://{same}")],
@@ -537,6 +745,10 @@ mod tests {
                 rate_per_window: 50,
                 rate_window: Duration::from_secs(60),
                 max_body: 1024 * 1024,
+                registry_url: None,
+                expect_network_id: None,
+                expect_chain_id: None,
+                expect_genesis: None,
             })
             .unwrap(),
         )
@@ -564,8 +776,8 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_failover_when_chain_id_differs() {
-        let primary = serve_app(rpc_app("3", 1)).await;
-        let other = serve_app(rpc_app("9", 0)).await;
+        let primary = serve_app(rpc_app("3", "rsc-public", 1)).await;
+        let other = serve_app(rpc_app("9", "rsc-public", 0)).await;
         let gateway = serve_app(
             router(GatewayConfig {
                 rpc_backends: vec![format!("http://{primary}"), format!("http://{other}")],
@@ -576,6 +788,10 @@ mod tests {
                 rate_per_window: 50,
                 rate_window: Duration::from_secs(60),
                 max_body: 1024 * 1024,
+                registry_url: None,
+                expect_network_id: None,
+                expect_chain_id: None,
+                expect_genesis: None,
             })
             .unwrap(),
         )
@@ -601,6 +817,46 @@ mod tests {
         assert!(!text.contains("\"result\""));
     }
 
+    #[tokio::test]
+    async fn refuses_failover_when_network_id_differs() {
+        let primary = serve_app(rpc_app("3", "rsc-public", 1)).await;
+        let other = serve_app(rpc_app("3", "devnet", 0)).await;
+        let gateway = serve_app(
+            router(GatewayConfig {
+                rpc_backends: vec![format!("http://{primary}"), format!("http://{other}")],
+                mobile_backend: None,
+                community_backend: None,
+                timeout: Duration::from_secs(2),
+                health_ttl: Duration::ZERO,
+                rate_per_window: 50,
+                rate_window: Duration::from_secs(60),
+                max_body: 1024 * 1024,
+                registry_url: None,
+                expect_network_id: None,
+                expect_chain_id: None,
+                expect_genesis: None,
+            })
+            .unwrap(),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let payload = r#"{"jsonrpc":"2.0","id":9,"method":"rsc_getStatus","params":[]}"#;
+        let first = client
+            .post(format!("http://{gateway}/rpc"))
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.status(), 200);
+        let second = client
+            .post(format!("http://{gateway}/rpc"))
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(second.status(), 503);
+    }
+
     #[test]
     fn rejects_metadata_backend_and_self_port() {
         let config = GatewayConfig {
@@ -612,6 +868,10 @@ mod tests {
             rate_per_window: 1,
             rate_window: Duration::from_secs(60),
             max_body: 1024,
+            registry_url: None,
+            expect_network_id: None,
+            expect_chain_id: None,
+            expect_genesis: None,
         };
         assert!(validate_gateway(&config, Some(8544)).is_err());
         let looped = GatewayConfig {
@@ -638,6 +898,10 @@ mod tests {
                 rate_per_window: 20,
                 rate_window: Duration::from_secs(60),
                 max_body: 1024 * 1024,
+                registry_url: None,
+                expect_network_id: None,
+                expect_chain_id: None,
+                expect_genesis: None,
             })
             .unwrap(),
         )
@@ -656,5 +920,73 @@ mod tests {
             .unwrap();
         assert_eq!(community.status(), 503);
         assert!(community.text().await.unwrap().contains("backend unavailable"));
+    }
+
+    #[tokio::test]
+    async fn registry_read_uses_a_limited_node_and_archive_does_not() {
+        let reader = serve_app(rpc_app("3", "rsc-public", 0)).await;
+        let genesis = "ab".repeat(32);
+        let record = json!({
+            "peer_id": "12D3KooWReader",
+            "network_id": "rsc-public",
+            "chain_id": 3,
+            "p2p_multiaddr": null,
+            "rpc_public_url": format!("http://{reader}/rpc"),
+            "service_url": null,
+            "node_type": "community",
+            "status": "ONLINE",
+            "last_heartbeat": 10,
+            "registered_at": 10,
+            "software_version": "0.1.0",
+            "primary_rpc": false,
+            "produces_blocks": false,
+            "public_key_hex": "aa",
+            "sequence": 1,
+            "genesis_hash": genesis,
+            "block_height": 4,
+            "finalized_height": 3,
+            "capabilities": ["read"]
+        });
+        let registry = serve_app(Router::new().route(
+            "/v1/nodes",
+            get(move || {
+                let record = record.clone();
+                async move { Json(json!({"nodes": [record]})) }
+            }),
+        ))
+        .await;
+        let gateway = serve_app(
+            router(GatewayConfig {
+                rpc_backends: vec!["http://127.0.0.1:1".into()],
+                mobile_backend: None,
+                community_backend: None,
+                timeout: Duration::from_secs(1),
+                health_ttl: Duration::from_secs(30),
+                rate_per_window: 20,
+                rate_window: Duration::from_secs(60),
+                max_body: 1024 * 1024,
+                registry_url: Some(format!("http://{registry}")),
+                expect_network_id: Some("rsc-public".into()),
+                expect_chain_id: Some(3),
+                expect_genesis: Some(genesis),
+            })
+            .unwrap(),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let read = client
+            .post(format!("http://{gateway}/rpc"))
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"rsc_getBalance","params":{}}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read.status(), 200);
+        let archive = client
+            .post(format!("http://{gateway}/rpc"))
+            .body(r#"{"jsonrpc":"2.0","id":1,"method":"rsc_getBlock","params":{}}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(archive.status(), 503);
     }
 }

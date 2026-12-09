@@ -1,0 +1,25 @@
+{
+	auto_https off
+	servers {
+		protocols h1
+	}
+}
+
+http://{$RSC_PUBLIC_HOST} {
+	encode gzip
+
+	handle /peer {
+		root * /srv/rsc
+		rewrite * /peer.txt
+		file_server
+	}
+
+	handle {
+		reverse_proxy chain:8544 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 12s
+			}
+		}
+	}
+}

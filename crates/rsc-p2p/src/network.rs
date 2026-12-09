@@ -147,6 +147,8 @@ pub struct NetworkConfig {
     pub relay_server: bool,
     /// Multiaddr del relay, con `/p2p/<PeerId>`. La reserva sale de `listen_on` + `/p2p-circuit`.
     pub relay_client: Option<Multiaddr>,
+    /// Relays de otra máquina. Se marcan si el primero no reserva.
+    pub relay_fallbacks: Vec<Multiaddr>,
     /// Destino a marcar por el circuito después de una reserva aceptada.
     pub circuit_dial: Option<Multiaddr>,
 }
@@ -164,6 +166,11 @@ impl NetworkConfig {
             p.validate()?;
         }
         if let Some(addr) = &self.relay_client {
+            if peer_id_from_multiaddr(addr).is_none() {
+                return Err(P2pError::InvalidAddress);
+            }
+        }
+        for addr in &self.relay_fallbacks {
             if peer_id_from_multiaddr(addr).is_none() {
                 return Err(P2pError::InvalidAddress);
             }
@@ -192,6 +199,7 @@ impl Default for NetworkConfig {
             capabilities: vec!["full-node".into()],
             relay_server: false,
             relay_client: None,
+            relay_fallbacks: Vec::new(),
             circuit_dial: None,
         }
     }
@@ -412,6 +420,11 @@ impl RscNetwork {
             }
         }
         subscribe_all(&mut swarm, &config.network_id)?;
+        let bootstrap_dials: Vec<Multiaddr> = config
+            .bootstrap_peers
+            .iter()
+            .flat_map(|boot| boot.addresses.clone())
+            .collect();
 
         let (cmd_tx, cmd_rx) = mpsc::channel(config.limits.max_command_queue);
         let (ev_tx, ev_rx) = mpsc::channel(config.limits.max_event_queue);
@@ -421,6 +434,9 @@ impl RscNetwork {
             local_peer_id,
         };
         tokio::spawn(event_loop(swarm, config, cmd_rx, ev_tx));
+        for address in bootstrap_dials {
+            let _ = handle.dial(address);
+        }
         Ok(Self {
             handle,
             events: ev_rx,
@@ -655,6 +671,9 @@ async fn event_loop(
         &events,
         NetworkEvent::Presence(presence::format_note(&presence::PresenceNote::Unknown)),
     );
+    let start = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut retry = tokio::time::interval_at(start, Duration::from_secs(2));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             cmd = cmds.recv() => {
@@ -667,7 +686,64 @@ async fn event_loop(
             event = swarm.select_next_some() => {
                 handle_swarm(&mut swarm, &mut state, &events, event);
             }
+            _ = retry.tick() => {
+                redial_bootstraps(&mut swarm, &state, &events);
+            }
         }
+    }
+}
+
+fn redial_bootstraps(
+    swarm: &mut Swarm<RscBehaviour>,
+    state: &LoopState,
+    events: &mpsc::Sender<NetworkEvent>,
+) {
+    for boot in &state.config.bootstrap_peers {
+        if state
+            .registry
+            .get(&boot.peer_id)
+            .is_some_and(|info| info.connection_state == PeerState::Connected || info.is_banned(Instant::now()))
+        {
+            continue;
+        }
+        let Some(address) = boot.addresses.first() else {
+            continue;
+        };
+        if swarm.dial(address.clone()).is_err() {
+            emit(
+                events,
+                NetworkEvent::DialFailed {
+                    peer: Some(boot.peer_id),
+                    error: P2pError::Dial,
+                },
+            );
+        }
+    }
+}
+
+fn promote_relay(
+    swarm: &mut Swarm<RscBehaviour>,
+    state: &mut LoopState,
+    events: &mpsc::Sender<NetworkEvent>,
+) {
+    if state.relay_reserved || state.config.relay_fallbacks.is_empty() {
+        return;
+    }
+    let next = state.config.relay_fallbacks.remove(0);
+    state.relay_listening = false;
+    state.config.relay_client = Some(next.clone());
+    emit(
+        events,
+        NetworkEvent::Relay(format!("relay-fallback {next}")),
+    );
+    if swarm.dial(next).is_err() {
+        emit(
+            events,
+            NetworkEvent::DialFailed {
+                peer: None,
+                error: P2pError::Dial,
+            },
+        );
     }
 }
 
@@ -904,6 +980,7 @@ fn handle_swarm(
                 emit(events, NetworkEvent::Relay(format!("relay-lost {peer_id}")));
                 let actions = state.presence.on_relay_lost();
                 apply_presence(swarm, events, actions);
+                promote_relay(swarm, state, events);
             }
             if num_established == 0 {
                 state.registry.entry(peer_id).connection_state = PeerState::Disconnected;
@@ -918,6 +995,7 @@ fn handle_swarm(
                     events,
                     NetworkEvent::Relay("reservation-failed".to_string()),
                 );
+                promote_relay(swarm, state, events);
             }
         }
         SwarmEvent::OutgoingConnectionError { peer_id, .. } => {
@@ -952,10 +1030,13 @@ fn maybe_reserve(
     let circuit = addr.with(Protocol::P2pCircuit);
     match swarm.listen_on(circuit) {
         Ok(_) => state.relay_listening = true,
-        Err(_) => emit(
-            events,
-            NetworkEvent::Relay("reservation-failed".to_string()),
-        ),
+        Err(_) => {
+            emit(
+                events,
+                NetworkEvent::Relay("reservation-failed".to_string()),
+            );
+            promote_relay(swarm, state, events);
+        }
     }
 }
 

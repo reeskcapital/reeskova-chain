@@ -15,6 +15,7 @@ rsc-crypto = { path = "../../crates/rsc-crypto" }
 rsc-genesis = { path = "../../crates/rsc-genesis" }
 rsc-ledger = { path = "../../crates/rsc-ledger" }
 rsc-state = { path = "../../crates/rsc-state" }
+rsc-registry = { path = "../../crates/rsc-registry", default-features = false }
 rsc-rpc = { path = "../../crates/rsc-rpc" }
 rsc-storage = { path = "../../crates/rsc-storage" }
 serde_json = "1.0"

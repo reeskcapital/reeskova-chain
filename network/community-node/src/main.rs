@@ -1,7 +1,7 @@
 //! API de nodos de la comunidad.
 //!
-//! Cualquier PC liga un nodo con HTTP, sin instalar este binario:
-//! `curl -X POST …/community/link -d '{"user":"rsc…"}'`.
+//! Cualquier PC liga un nodo con HTTP, sin instalar este binario.
+//! El cuerpo es la prueba de la wallet: `address`, `public_key` y `signature`.
 
 #![forbid(unsafe_code)]
 
@@ -47,6 +47,10 @@ fn main() -> ExitCode {
     };
     println!("comunidad {} en {}", nodes.api(), config.bind);
     let _ = std::io::stdout().flush();
+    let probe = local_probe(&config.bind, "/community");
+    let key_path = config.state.with_extension("p2p.key");
+    let _announcer =
+        rsc_registry::spawn_from_env(rsc_registry::NodeType::Community, &key_path, Some(probe));
     let shared = Arc::new(Mutex::new(nodes));
     for stream in listener.incoming() {
         let stream = match stream {
@@ -60,6 +64,15 @@ fn main() -> ExitCode {
         });
     }
     ExitCode::SUCCESS
+}
+
+fn local_probe(bind: &str, path: &str) -> String {
+    match bind.rsplit_once(':') {
+        Some((host, port)) if host == "0.0.0.0" || host == "::" || host == "[::]" => {
+            format!("http://127.0.0.1:{port}{path}")
+        }
+        _ => format!("http://{bind}{path}"),
+    }
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Config, String> {
@@ -196,7 +209,7 @@ fn path_name(path: &str) -> &str {
 }
 
 fn post_link(body: &str, nodes: &mut CommunityNodes) -> (u16, String) {
-    let user = match user_from(body) {
+    let user = match wallet_from(body) {
         Ok(user) => user,
         Err(message) => return (400, error_json(message)),
     };
@@ -207,7 +220,7 @@ fn post_link(body: &str, nodes: &mut CommunityNodes) -> (u16, String) {
 }
 
 fn post_unlink(body: &str, nodes: &mut CommunityNodes) -> (u16, String) {
-    let user = match user_from(body) {
+    let user = match wallet_from(body) {
         Ok(user) => user,
         Err(message) => return (400, error_json(message)),
     };
@@ -217,17 +230,23 @@ fn post_unlink(body: &str, nodes: &mut CommunityNodes) -> (u16, String) {
     }
 }
 
-fn user_from(body: &str) -> Result<String, &'static str> {
+fn wallet_from(body: &str) -> Result<String, &'static str> {
     let value: serde_json::Value = serde_json::from_str(body).map_err(|_| "json")?;
-    let user = value
-        .get("user")
+    let address = value
+        .get("address")
         .and_then(|item| item.as_str())
-        .ok_or("usuario")?;
-    let user = user.trim();
-    if user.is_empty() || user.len() > 128 {
-        return Err("usuario");
-    }
-    Ok(user.to_string())
+        .ok_or("firma")?;
+    let public_key = value
+        .get("public_key")
+        .and_then(|item| item.as_str())
+        .ok_or("firma")?;
+    let signature = value
+        .get("signature")
+        .and_then(|item| item.as_str())
+        .ok_or("firma")?;
+    let proof = rsc_wallet::operator::OperatorProof::verify_hex(address, public_key, signature)
+        .map_err(|_| "firma")?;
+    Ok(proof.address().to_string())
 }
 
 fn state_json(nodes: &CommunityNodes, step: Option<&CommunityStep>) -> String {
@@ -239,6 +258,7 @@ fn state_json(nodes: &CommunityNodes, step: Option<&CommunityStep>) -> String {
             serde_json::json!({
                 "index": link.index,
                 "user": link.user,
+                "address": link.user,
                 "open": link.open,
                 "api": link.api,
             })
@@ -319,18 +339,36 @@ mod tests {
         let idle: serde_json::Value = serde_json::from_str(&idle).unwrap();
         assert_eq!(idle["open_nodes"], 0);
 
-        let (status, body) = handle(
-            "POST",
-            "/community/link",
-            r#"{"user":"rsc-from-terminal"}"#,
-            &mut nodes,
-        );
+        let (wallet, proof_body) = signed_link();
+        let (status, unsigned) = handle("POST", "/community/link", r#"{"user":"rsc"}"#, &mut nodes);
+        assert_eq!(status, 400);
+        assert!(unsigned.contains("firma"));
+
+        let (status, body) = handle("POST", "/community/link", &proof_body, &mut nodes);
         assert_eq!(status, 200);
         let body: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["changed"], true);
         assert_eq!(body["opened"], 0);
         assert_eq!(body["open_nodes"], 1);
-        assert_eq!(body["links"][0]["user"], "rsc-from-terminal");
+        assert_eq!(body["links"][0]["user"], wallet);
+        assert_eq!(body["links"][0]["address"], wallet);
+
+        let (status, again) = handle("POST", "/community/link", &proof_body, &mut nodes);
+        assert_eq!(status, 200);
+        let again: serde_json::Value = serde_json::from_str(&again).unwrap();
+        assert_eq!(again["changed"], false);
+        assert_eq!(again["open_nodes"], 1);
         assert_eq!(path_name("/community/unlink"), "/unlink");
+    }
+
+    fn signed_link() -> (String, String) {
+        let (wallet, proof) = rsc_wallet::operator::OperatorProof::create().unwrap();
+        let body = serde_json::json!({
+            "address": proof.address(),
+            "public_key": proof.public_key_hex(),
+            "signature": proof.signature_hex(),
+        })
+        .to_string();
+        (wallet.address().to_string(), body)
     }
 }

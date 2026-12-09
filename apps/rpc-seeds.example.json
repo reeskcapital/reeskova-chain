@@ -1,7 +1,7 @@
 {
   "endpoints": [
     "https://rpc.reeskova-chain.xyz/rpc",
-    "http://rpc.reeskova-chain.xyz/rpc"
+    "http://127.0.0.1:18545/rpc"
   ],
-  "note": "El dominio es la forma universal de conectar. No usar localhost en producción."
+  "note": "Public testnet rsc-public chain 3. El segundo RPC es independiente. El cliente rechaza otra red."
 }

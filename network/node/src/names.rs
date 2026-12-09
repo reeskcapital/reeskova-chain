@@ -47,7 +47,10 @@ impl NameBook {
         if guard.contains_key(&key) {
             return Err(());
         }
-        if guard.values().any(|known| known.account_id == record.account_id) {
+        if guard
+            .values()
+            .any(|known| known.account_id == record.account_id)
+        {
             return Err(());
         }
         guard.insert(key, record);

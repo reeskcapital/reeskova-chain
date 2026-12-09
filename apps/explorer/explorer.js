@@ -1,25 +1,17 @@
-/** Semillas de bootstrap. Dominio público primero (usuarios sin el repo). */
-/** Única puerta pública: el dominio. Los nodos se ligan aquí. */
-const SEEDS = [
-  "https://rpc.reeskova-chain.xyz/rpc",
-  "http://rpc.reeskova-chain.xyz/rpc",
-];
-
-if (location.protocol !== "file:") {
-  SEEDS.unshift(new URL("/rpc", location.origin).href);
-}
-
 const RECENT = 16;
 const view = document.getElementById("view");
 const stats = document.getElementById("stats");
 const network = document.getElementById("network");
 const apiNote = document.getElementById("api-note");
+document.getElementById("notice").textContent = RscNet.NOTICE;
 
 let drawnKey = "";
-let activeApi = SEEDS[0];
-let knownEndpoints = SEEDS.slice();
+let drawing = false;
+let certified = null;
 
-apiNote.textContent = "discovery · " + knownEndpoints.join(" · ");
+function rpc(method, params) {
+  return RscNet.call(method, params);
+}
 
 document.getElementById("search").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -39,74 +31,6 @@ window.addEventListener("hashchange", () => {
   drawnKey = "";
   draw();
 });
-
-function normalizeRpcUrl(url) {
-  const trimmed = String(url || "").trim().replace(/\/+$/, "");
-  if (!trimmed) return null;
-  if (!/^https?:\/\//i.test(trimmed)) return null;
-  return /\/rpc$/i.test(trimmed) ? trimmed : trimmed + "/rpc";
-}
-
-function mergeEndpoints(list) {
-  const seen = new Set();
-  const out = [];
-  for (const raw of list) {
-    const url = normalizeRpcUrl(raw);
-    if (!url || seen.has(url)) continue;
-    seen.add(url);
-    out.push(url);
-  }
-  return out;
-}
-
-async function rpcOnce(api, method, params) {
-  const response = await fetch(api, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: params || {} }),
-  });
-  if (!response.ok) {
-    throw new Error("la API no respondió");
-  }
-  const body = await response.json();
-  if (body.error) {
-    const error = new Error(body.error.message || "error");
-    error.code = body.error.code;
-    throw error;
-  }
-  return body.result;
-}
-
-async function refreshDirectory(api) {
-  try {
-    const listed = await rpcOnce(api, "rsc_getRpcEndpoints", {});
-    const urls = Array.isArray(listed)
-      ? listed.map((entry) => entry && entry.url).filter(Boolean)
-      : [];
-    knownEndpoints = mergeEndpoints([api].concat(urls).concat(SEEDS));
-    apiNote.textContent = "activo " + api + " · seeds " + knownEndpoints.length;
-  } catch (_) {
-    /* keep previous directory */
-  }
-}
-
-async function rpc(method, params) {
-  const order = mergeEndpoints([activeApi].concat(knownEndpoints).concat(SEEDS));
-  let lastError = new Error("ningún RPC respondió");
-  for (const api of order) {
-    try {
-      const result = await rpcOnce(api, method, params);
-      if (api !== activeApi) {
-        activeApi = api;
-        await refreshDirectory(api);
-      }
-      return result;
-    } catch (error) {
-      lastError = error;
-    }
-  }
-  throw lastError;
-}
 
 function esc(value) {
   return String(value)
@@ -135,28 +59,43 @@ function route() {
 }
 
 async function draw() {
+  if (drawing) return;
+  drawing = true;
   let status;
   let info;
   try {
     [status, info] = await Promise.all([rpc("rsc_getStatus"), rpc("rsc_getNodeInfo")]);
-    await refreshDirectory(activeApi);
+    certified = await RscNet.certifiedFinality();
+    apiNote.textContent = "activo " + (RscNet.active() || "—") + " · " + RscNet.endpoints().length + " rpc";
   } catch (error) {
     stats.innerHTML = "";
     view.innerHTML = `<p class="error">${esc(error.message)}</p>`;
+    drawing = false;
     return;
   }
-  network.textContent = info.network_id + " · cadena " + info.chain_id + " · " + info.sync_status;
+  if (info.network_id !== RscNet.TESTNET.network_id || info.chain_id !== RscNet.TESTNET.chain_id) {
+    stats.innerHTML = "";
+    view.innerHTML = `<p class="error">El RPC no es la public testnet.</p>`;
+    drawing = false;
+    return;
+  }
+  network.textContent = info.network_id + " · chain " + info.chain_id + " · altura " + status.latest_height;
   const current = route();
   const pageKey = current.name === "home"
-    ? "home:" + status.latest_height
+    ? "home:" + status.latest_height + ":" + (certified ? certified.height : "open")
     : current.name + ":" + current.id;
+  const finalLabel = certified ? certified.height : "sin certificado";
+  const finalHref = certified ? "#/block/" + certified.height : "";
   stats.innerHTML = [
+    stat("Chain", info.chain_id),
+    stat("Red", info.network_id),
     stat("Altura", status.latest_height, "#/block/" + status.latest_height),
-    stat("Finalizado", status.finalized_height, "#/block/" + status.finalized_height),
-    stat("Época", status.epoch),
-    stat("Sincronizando", status.syncing ? "sí" : "no"),
+    stat("Altura finalizada", finalLabel, finalHref),
   ].join("");
-  if (pageKey === drawnKey) return;
+  if (pageKey === drawnKey) {
+    drawing = false;
+    return;
+  }
   try {
     if (current.name === "home") await drawHome(status);
     else if (current.name === "block") await drawBlock(current.id);
@@ -165,11 +104,14 @@ async function draw() {
     else if (current.name === "lookup") await drawLookup(current.id);
     else view.innerHTML = `<p class="note">Esa página no existe.</p>`;
     const now = route();
-    const nowKey = now.name === "home" ? "home:" + status.latest_height : now.name + ":" + now.id;
+    const nowKey = now.name === "home"
+      ? "home:" + status.latest_height + ":" + (certified ? certified.height : "open")
+      : now.name + ":" + now.id;
     if (nowKey === pageKey) drawnKey = pageKey;
   } catch (error) {
     view.innerHTML = `<p class="error">${esc(error.message)}</p>`;
   }
+  drawing = false;
 }
 
 function stat(label, value, href) {
@@ -185,39 +127,52 @@ async function drawHome(status) {
   for (let height = tip; height >= 0 && heights.length < RECENT; height -= 1) {
     heights.push(height);
   }
-  const blocks = [];
-  for (const height of heights) {
-    try {
-      blocks.push(await rpc("rsc_getBlockByHeight", { height }));
-    } catch (_) {
-      /* skip missing */
-    }
-  }
   view.innerHTML = `
     <section>
       <h2>Bloques recientes</h2>
       <div class="list">
-        ${blocks.map((block) => `
-          <a class="row" href="#/block/${esc(block.height)}">
-            <strong>#${esc(block.height)}</strong>
-            <span>${esc(short(block.hash))}</span>
-            <span>${esc(when(block.timestamp))}</span>
-            <span>${esc((block.transactions || []).length)} tx</span>
+        ${heights.map((height) => `
+          <a class="row" href="#/block/${height}" id="block-${height}">
+            <strong>#${height}</strong>
+            <span>cargando</span>
+            <span></span>
+            <span></span>
           </a>
         `).join("") || `<p class="note">Sin bloques.</p>`}
       </div>
     </section>
   `;
+  await Promise.all(heights.map(async (height) => {
+    try {
+      const block = await rpc("rsc_getBlockByHeight", { height });
+      const row = document.getElementById("block-" + height);
+      if (!row) return;
+      row.innerHTML = `
+        <strong>#${esc(block.height)}</strong>
+        <span>${esc(short(block.hash))}</span>
+        <span>${esc(when(block.timestamp))}</span>
+        <span>${esc((block.transactions || []).length)} tx</span>
+      `;
+    } catch (_) {
+      /* la fila de altura queda */
+    }
+  }));
 }
 
 async function drawBlock(id) {
   const block = /^\d+$/.test(id)
     ? await rpc("rsc_getBlockByHeight", { height: Number(id) })
     : await rpc("rsc_getBlock", { block_hash: id });
+  const final = certified
+    && Number(block.height) === certified.height
+    && String(block.hash).toLowerCase() === certified.hash
+    ? "finalizado con certificado"
+    : "no finalizado";
   view.innerHTML = `
     <section>
       <h2>Bloque #${esc(block.height)}</h2>
       <dl class="meta">
+        <div><dt>Finalidad</dt><dd>${esc(final)}</dd></div>
         <div><dt>Hash</dt><dd>${esc(block.hash)}</dd></div>
         <div><dt>Padre</dt><dd><a href="#/block/${esc(block.parent_hash)}">${esc(short(block.parent_hash))}</a></dd></div>
         <div><dt>Timestamp</dt><dd>${esc(when(block.timestamp))}</dd></div>
@@ -233,6 +188,12 @@ async function drawBlock(id) {
   `;
 }
 
+function txState(tx) {
+  if (tx.status !== "included" || tx.block_height == null) return tx.status || "no incluida";
+  if (certified && Number(tx.block_height) <= certified.height) return "incluida y finalizada";
+  return "incluida, sin certificado de finalidad";
+}
+
 async function drawTx(id) {
   const tx = await rpc("rsc_getTransaction", { transaction_hash: id });
   view.innerHTML = `
@@ -240,7 +201,7 @@ async function drawTx(id) {
       <h2>Transacción</h2>
       <dl class="meta">
         <div><dt>Hash</dt><dd>${esc(tx.hash)}</dd></div>
-        <div><dt>Estado</dt><dd>${esc(tx.status)}</dd></div>
+        <div><dt>Estado</dt><dd>${esc(txState(tx))}</dd></div>
         <div><dt>Bloque</dt><dd>${tx.block_height == null ? "—" : `<a href="#/block/${esc(tx.block_height)}">#${esc(tx.block_height)}</a>`}</dd></div>
         <div><dt>Índice</dt><dd>${esc(tx.index == null ? "—" : tx.index)}</dd></div>
       </dl>

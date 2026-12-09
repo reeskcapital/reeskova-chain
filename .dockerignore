@@ -5,3 +5,6 @@ target/
 .env.*
 run_tests.ps1
 run_tests.bat
+deploy/public-rpc/var
+**/*.log
+tmp-*

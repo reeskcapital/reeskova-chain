@@ -10,12 +10,6 @@ New-Item -ItemType Directory -Force -Path $Data | Out-Null
 $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
 $env:PATH = "C:\Program Files\LLVM\bin;" + $env:PATH
 
-Write-Host "=== IPs públicas de este host (para Porkbun) ==="
-try { Write-Host ("IPv4 = " + (Invoke-RestMethod https://api.ipify.org -TimeoutSec 8)) } catch { Write-Host "IPv4 = (falló)" }
-try { Write-Host ("IPv6 = " + (Invoke-RestMethod https://api64.ipify.org -TimeoutSec 8)) } catch { Write-Host "IPv6 = (falló)" }
-Write-Host "Poné esas IPs en el DNS A / AAAA de rpc.reeskova-chain.xyz y borrá el AAAA viejo."
-Write-Host ""
-
 if (-not (Test-Path $Genesis)) {
   Write-Host "Generando génesis bootstrap..."
   & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "generate-genesis.ps1")
@@ -48,4 +42,5 @@ Write-Host "Luego, en otra terminal: caddy run --config deploy\public-rpc\Caddyf
   --genesis $Genesis `
   --rpc-bind 127.0.0.1:8545 `
   --rpc-public-url https://rpc.reeskova-chain.xyz/rpc `
+  --registry-url http://127.0.0.1:8550 `
   --rpc-seed https://rpc.reeskova-chain.xyz/rpc

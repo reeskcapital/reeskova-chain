@@ -13,7 +13,9 @@ use crate::events::AmmEvent;
 use crate::math::amount::{checked_add, checked_sub, mul_div_floor};
 use crate::math::shares::{self, MintResult, RedeemResult};
 use crate::pool::{AssetCatalog, PoolRegistry};
-use crate::types::{AssetId, LpShares, PoolId, Reserves};
+use crate::types::{LpShares, PoolId, Reserves};
+#[cfg(test)]
+use crate::types::AssetId;
 use crate::AmmError;
 use rsc_core::{AccountId, Amount, BlockHeight, Hash};
 

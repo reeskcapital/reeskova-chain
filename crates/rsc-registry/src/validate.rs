@@ -42,6 +42,43 @@ pub struct ScreenedEndpoints {
     pub produces_blocks: bool,
 }
 
+/// `-` o 64 hexadecimales. El token firmado es minúsculo.
+pub fn signed_genesis(raw: &str) -> Result<String, ValidateError> {
+    let text = raw.trim();
+    if text.is_empty() || text == "-" {
+        return Ok("-".to_string());
+    }
+    if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ValidateError::Request);
+    }
+    Ok(text.to_ascii_lowercase())
+}
+
+/// El conjunto firmado tiene que ser un subconjunto de lo que el tipo puede ofrecer.
+pub fn signed_capabilities(
+    kind: NodeType,
+    claimed: &[String],
+) -> Result<String, ValidateError> {
+    use crate::types::{allowed_capabilities, capability_token, RpcCapability};
+    let allowed = allowed_capabilities(kind);
+    if claimed.is_empty() {
+        return if allowed.is_empty() {
+            Ok("-".to_string())
+        } else {
+            Err(ValidateError::Policy)
+        };
+    }
+    let mut items = Vec::with_capacity(claimed.len());
+    for item in claimed {
+        let capability = RpcCapability::parse(item).ok_or(ValidateError::Policy)?;
+        if !allowed.contains(&capability) {
+            return Err(ValidateError::Policy);
+        }
+        items.push(capability);
+    }
+    Ok(capability_token(&items))
+}
+
 pub fn screen_endpoints(
     kind: NodeType,
     rpc: Option<&str>,
@@ -398,11 +435,10 @@ mod tests {
         assert!(screened.produces_blocks);
         assert_eq!(screened.rpc_public_url.as_deref(), Some(url));
 
-        assert_eq!(
-            screen_endpoints(NodeType::Mobile, Some(url), None, false, &[]),
-            Err(ValidateError::Policy)
-        );
-        let mobile = screen_endpoints(
+        let mobile = screen_endpoints(NodeType::Mobile, Some(url), None, false, &[]).unwrap();
+        assert!(!mobile.primary_rpc);
+        assert_eq!(mobile.rpc_public_url.as_deref(), Some(url));
+        let mobile_service = screen_endpoints(
             NodeType::Mobile,
             None,
             Some("https://rpc.reeskova-chain.xyz/mobile"),
@@ -410,9 +446,9 @@ mod tests {
             &["rpc.reeskova-chain.xyz".into()],
         )
         .unwrap();
-        assert!(!mobile.primary_rpc);
-        assert!(!mobile.produces_blocks);
-        assert!(mobile.rpc_public_url.is_none());
+        assert!(!mobile_service.primary_rpc);
+        assert!(!mobile_service.produces_blocks);
+        assert!(mobile_service.rpc_public_url.is_none());
 
         assert!(screen_endpoints(
             NodeType::Full,

@@ -15,3 +15,8 @@
 .env.*
 *.pem
 *.key
+
+# Cloudflare tunnel credentials and the local tunnel id
+deploy/public-rpc/cloudflared/*.json
+deploy/public-rpc/cloudflared/config.yml
+deploy/public-rpc/cloudflared/tunnel.id

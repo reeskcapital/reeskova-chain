@@ -1,0 +1,31 @@
+{
+  "amm_assets": [],
+  "amm_balances": [],
+  "amm_governors": [],
+  "amm_permissionless_creation": true,
+  "chain_id": 3,
+  "initial_accounts": [
+    {
+      "account_id": "0x5beec54367059e4865ba34000cb48e28d5ac7e19de6bf4fa0c4b3b426012454f",
+      "allocation": "community",
+      "native_balance": 1000000,
+      "owner_key_id": "0x94c3dff7c6159776e7b0bc696fd7c99a07043c618d21c0f6c4d4758c74e74d07"
+    }
+  ],
+  "parameters": {
+    "amount_scale": 1000000,
+    "committee_size": 8,
+    "consensus_randomness_seed": "0xa5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+    "epoch_length": 32,
+    "max_block_size": 1048576,
+    "max_transaction_bytes": 131072,
+    "max_transactions_per_block": 1000,
+    "max_validator_weight": 1000,
+    "min_validator_weight": 1,
+    "min_validators_for_distributed": 4,
+    "minimum_fee": 0
+  },
+  "timestamp": 1700000000,
+  "validators": [],
+  "version": 1
+}

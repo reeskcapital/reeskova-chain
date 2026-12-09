@@ -1,4 +1,4 @@
-//! Lee la configuración, abre una base, escribe el bloque 0 si falta el tip, reconstruye el ledger, arranca el mempool y el swarm. El motor de consenso solo existe si el génesis trae un comité. Este proceso no sella, no vota y no fabrica pruebas de finality.
+//! Lee la configuración, abre una base, escribe el bloque 0 si falta el tip, reconstruye el ledger, arranca el mempool y el swarm. El motor de consenso solo existe si el génesis trae un comité. Con `RSC_BLOCK_PRODUCER=1` este proceso sella un bloque por intervalo: el `proposer` es la wallet ligada en `operator.json`, y la liquidación paga esa cuenta si minó. Sin esa variable retiene el bloque que llega por gossip y solo lo escribe cuando el comité lo finaliza.
 
 use std::collections::VecDeque;
 use std::env;
@@ -14,9 +14,11 @@ use rsc_chain::{
     RawTransaction, RocksDbChainStore,
 };
 use rsc_consensus::{
-    ConsensusConfig, ConsensusEngine, ConsensusEvent, ConsensusPhase, FinalityProof, NetworkMode,
-    ParticipationScore, QuorumCertificate, ValidatorRecord, ValidatorSet, Vote, VotePhase,
+    ConsensusConfig, ConsensusEngine, FinalityProof, NetworkMode, ParticipationScore,
+    QuorumCertificate, ValidatorRecord, ValidatorSet, VotePhase,
 };
+#[cfg(test)]
+use rsc_consensus::{ConsensusEvent, ConsensusPhase, Vote};
 use rsc_core::{AccountId, BlockHash, BlockHeight, Hash, Nonce, Timestamp};
 use rsc_execution::{ExecutionConfig, ExecutionEngine};
 use rsc_genesis::GenesisAllocationCategory;
@@ -37,8 +39,8 @@ use rsc_rpc::{
     decode_hex, encode_hex, merge_rpc_endpoints, normalize_rpc_url, AmmService, ChainService,
     ConsensusService, NodeService, RpcAccount, RpcAddLiquidityQuote, RpcAsset, RpcAssetBalance,
     RpcBalance, RpcBlock, RpcConfig, RpcContext, RpcEndpoint, RpcFinality, RpcLpPosition,
-    RpcNodeInfo, RpcPool, RpcServer, RpcStatus, RpcSubmitResult, RpcSwapQuote, RpcTransaction,
-    RpcValidator, ServiceError, ServiceFut, StateService, TransactionService,
+    RpcNodeInfo, RpcNodeLink, RpcPool, RpcServer, RpcStatus, RpcSubmitResult, RpcSwapQuote,
+    RpcTransaction, RpcValidator, ServiceError, ServiceFut, StateService, TransactionService,
 };
 use rsc_state::derive_account_id;
 use rsc_state::{
@@ -46,6 +48,7 @@ use rsc_state::{
 };
 use rsc_storage::{ColumnFamily, DatabaseConfig, RscDatabase, StorageBatch, StorageError};
 
+mod mesh;
 mod names;
 
 /// Tope de valor que `DatabaseConfig` exige para abrir. No entra en la identidad.
@@ -90,64 +93,55 @@ struct Config {
     rpc_seeds: Vec<String>,
     /// Nodos ya conocidos (`--peer` repetible). No es un registro central.
     p2p_peers: Vec<String>,
+    /// `--listen`. Vacío usa el puerto por defecto.
+    p2p_listen: Option<String>,
     /// `--registry-url`. `None` usa `RSC_REGISTRY_URL` o el registro local.
     registry_url: Option<String>,
+    /// Arranque sin flags: red pública, génesis embebido y wallet de esta máquina.
+    join_public: bool,
 }
 
+const PUBLIC_RPC: &str = "http://rpc.reeskova-chain.xyz/rpc";
+const PUBLIC_ORIGIN: &str = "http://rpc.reeskova-chain.xyz";
+const PUBLIC_PEER_URL: &str = "http://rpc.reeskova-chain.xyz/peer";
+const EMBEDDED_GENESIS: &str = include_str!("../../../deploy/public-rpc/var/genesis.json");
+
 fn main() -> ExitCode {
-    let config = match parse_args(env::args().skip(1)) {
-        Ok(config) => config,
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("{err}");
-            return ExitCode::from(1);
+            pause_if_console();
+            ExitCode::from(1)
         }
-    };
-    let db = match open_database(&config) {
-        Ok(db) => Arc::new(db),
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::from(1);
-        }
-    };
-    let (state, store) = match share_database(db) {
-        Ok(shared) => shared,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::from(1);
-        }
-    };
-    if let Err(err) = ensure_tip(&state, &store, &config) {
-        eprintln!("{err}");
-        return ExitCode::from(1);
     }
-    if let Err(err) = rebuild_ledger(&store) {
-        eprintln!("{err}");
-        return ExitCode::from(1);
+}
+
+fn pause_if_console() {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        eprintln!();
+        eprintln!("Presiona Enter para cerrar.");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
     }
-    let (pool, execution) = match open_pool(&store) {
-        Ok(services) => services,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::from(1);
-        }
-    };
-    let consensus = match open_observer(&store, &config) {
-        Ok(engine) => engine,
-        Err(err) => {
-            eprintln!("{err}");
-            return ExitCode::from(1);
-        }
-    };
-    if let Err(err) = note_local_chain(&store, consensus.is_some()) {
-        eprintln!("{err}");
-        return ExitCode::from(1);
+}
+
+fn run() -> Result<(), String> {
+    let mut config = parse_args(env::args().skip(1))?;
+    if config.join_public {
+        eprintln!("buscando el primer nodo en {PUBLIC_PEER_URL}");
+        prepare_public_join(&mut config)?;
     }
+    let db = Arc::new(open_database(&config).map_err(|err| err.to_string())?);
+    let (state, store) = share_database(db).map_err(|err| err.to_string())?;
+    ensure_tip(&state, &store, &config)?;
+    rebuild_ledger(&store)?;
+    let (pool, execution) = open_pool(&store)?;
+    let consensus = open_observer(&store, &config)?;
+    note_local_chain(&store, consensus.is_some())?;
     let _ = execution;
-    if let Err(err) = serve_rpc(&config, state, store, consensus, pool) {
-        eprintln!("{err}");
-        return ExitCode::from(1);
-    }
-    ExitCode::SUCCESS
+    serve_rpc(&config, state, store, consensus, pool)
 }
 
 fn ensure_tip(state: &State, store: &RocksDbChainStore, config: &Config) -> Result<(), String> {
@@ -503,13 +497,18 @@ fn open_observer(
 
 fn extension_warning(height: u64, committee: bool) -> Option<&'static str> {
     if height > 0 && !committee {
-        Some("cadena local por encima del génesis sin comité autorizado; no se extiende ni se borra")
+        Some(
+            "cadena local por encima del génesis sin comité autorizado; no se extiende ni se borra",
+        )
     } else {
         None
     }
 }
 
 fn note_local_chain(store: &RocksDbChainStore, committee: bool) -> Result<(), String> {
+    if std::env::var("RSC_BLOCK_PRODUCER").ok().as_deref() == Some("1") {
+        return Ok(());
+    }
     let tip = store
         .get_canonical_tip()
         .map_err(|err| err.to_string())?
@@ -609,7 +608,12 @@ fn prepare_ready(state: &State, pool: &Mempool) -> Result<(), String> {
     Ok(())
 }
 
-fn commit_ready(state: &State, store: &RocksDbChainStore, pool: &Mempool) -> Result<(), String> {
+fn commit_ready(
+    state: &State,
+    store: &RocksDbChainStore,
+    pool: &Mempool,
+    proposer: AccountId,
+) -> Result<(), String> {
     let Some(pending) = pool.ready_transactions(1).into_iter().next() else {
         return Ok(());
     };
@@ -620,7 +624,14 @@ fn commit_ready(state: &State, store: &RocksDbChainStore, pool: &Mempool) -> Res
         return Err("hash distinto".into());
     }
     if matches!(&transaction.payload, TransactionPayload::Amm { .. }) {
-        return commit_ready_amm(state, store, pool, &transaction, &pending.raw_transaction);
+        return commit_ready_amm(
+            state,
+            store,
+            pool,
+            &transaction,
+            &pending.raw_transaction,
+            proposer,
+        );
     }
     let TransactionPayload::Transfer { recipient, amount } = transaction.payload.clone() else {
         return Err("payload distinto".into());
@@ -672,7 +683,7 @@ fn commit_ready(state: &State, store: &RocksDbChainStore, pool: &Mempool) -> Res
             timestamp: parent.header.timestamp,
             transactions_root: Hash::ZERO,
             state_root: Hash(*commitment.new_root().as_bytes()),
-            proposer: AccountId::ZERO,
+            proposer,
         },
         transactions: vec![RawTransaction(pending.raw_transaction.clone())],
     };
@@ -725,6 +736,7 @@ fn commit_ready_amm(
     pool: &Mempool,
     transaction: &Transaction,
     raw_transaction: &[u8],
+    proposer: AccountId,
 ) -> Result<(), String> {
     let id = transaction.id();
     let version = state.version().map_err(|err| err.to_string())?;
@@ -775,7 +787,7 @@ fn commit_ready_amm(
             timestamp: parent.header.timestamp,
             transactions_root: Hash::ZERO,
             state_root: Hash(*commitment.new_root().as_bytes()),
-            proposer: AccountId::ZERO,
+            proposer,
         },
         transactions: vec![RawTransaction(raw_transaction.to_vec())],
     };
@@ -839,6 +851,7 @@ fn commit_created(
     state: &State,
     store: &RocksDbChainStore,
     opening: &WalletOpening,
+    proposer: AccountId,
 ) -> Result<(), String> {
     let public =
         rsc_crypto::PublicKey::from_bytes(&opening.public_key).map_err(|err| err.to_string())?;
@@ -894,7 +907,7 @@ fn commit_created(
             timestamp: parent.header.timestamp,
             transactions_root: Hash::ZERO,
             state_root: Hash(*commitment.new_root().as_bytes()),
-            proposer: AccountId::ZERO,
+            proposer,
         },
         transactions: vec![RawTransaction(opening.raw.clone())],
     };
@@ -992,7 +1005,7 @@ fn resume(
     let commit = cast_local_vote(store, consensus, VotePhase::Commit)?;
     let proof = accept_commit(consensus, &commit)?;
     apply_finalized(state, store, consensus, &proof)?;
-    commit_ready(state, store, pool)?;
+    commit_ready(state, store, pool, AccountId::ZERO)?;
     align_engine(state, store, consensus)?;
     Ok(())
 }
@@ -1002,8 +1015,9 @@ const SECURITY_SEATS_KEY: &[u8] = b"RSC/MONETARY/V1/SEATS";
 /// Lee `security-seats.json` del directorio de datos y lo deja en la base.
 ///
 /// Cada entrada es un asiento que puede cobrar: `community` con una persona,
-/// o `mobile` con cuatro. Si el archivo no está, el nodo paga a los
-/// miembros reales del comité. Sin gente que cobre, el subsidio no se emite.
+/// o `mobile` con cuatro. Estar en el archivo no paga solo: la liquidación
+/// deja a quien además minó un bloque de ese día. Si el archivo no está, el
+/// nodo parte de los miembros del comité y aplica la misma regla.
 fn refresh_security_roster(store: &RocksDbChainStore, data_dir: &str) -> Result<(), String> {
     let path = std::path::Path::new(data_dir).join("security-seats.json");
     if !path.exists() {
@@ -1019,8 +1033,102 @@ fn refresh_security_roster(store: &RocksDbChainStore, data_dir: &str) -> Result<
         .map_err(|err| err.to_string())
 }
 
+fn operator_path(data_dir: &str) -> PathBuf {
+    PathBuf::from(data_dir).join("operator.json")
+}
+
+fn load_operator(
+    path: &std::path::Path,
+) -> Result<Option<rsc_wallet::operator::OperatorProof>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+    let address = value
+        .get("address")
+        .and_then(|item| item.as_str())
+        .ok_or("operator inválido")?;
+    let public_key = value
+        .get("public_key")
+        .and_then(|item| item.as_str())
+        .ok_or("operator inválido")?;
+    let signature = value
+        .get("signature")
+        .and_then(|item| item.as_str())
+        .ok_or("operator inválido")?;
+    rsc_wallet::operator::OperatorProof::verify_hex(address, public_key, signature)
+        .map(Some)
+        .map_err(|err| err.to_string())
+}
+
+fn save_operator(
+    path: &std::path::Path,
+    proof: &rsc_wallet::operator::OperatorProof,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let value = serde_json::json!({
+        "address": proof.address(),
+        "account_id": proof.account_id_hex(),
+        "public_key": proof.public_key_hex(),
+        "signature": proof.signature_hex(),
+    });
+    let text = serde_json::to_string(&value).map_err(|err| err.to_string())?;
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, text).map_err(|err| err.to_string())?;
+    std::fs::rename(&temporary, path).map_err(|err| err.to_string())
+}
+
+fn operator_seat(data_dir: &str) -> Result<Option<rsc_monetary::SecuritySeat>, String> {
+    match load_operator(&operator_path(data_dir))? {
+        Some(proof) => Ok(Some(rsc_monetary::SecuritySeat::community(AccountId(
+            proof.account_id(),
+        )))),
+        None => Ok(None),
+    }
+}
+
+fn offer_account(node: &NodeRpc, opening: WalletOpening) {
+    if let Ok(mut queue) = node.wallets.lock() {
+        queue.push_back(opening.clone());
+    }
+    if node.pool.insert(opening.raw.clone()).is_ok() {
+        if let Ok(slot) = node.outbound.lock() {
+            if let Some(handle) = slot.as_ref() {
+                let _ = handle.publish(GossipTopic::Transactions, opening.raw);
+            }
+        }
+    }
+}
+
+fn link_response(proof: Option<&rsc_wallet::operator::OperatorProof>, phrase: &str) -> RpcNodeLink {
+    match proof {
+        Some(proof) => RpcNodeLink {
+            linked: true,
+            address: proof.address().to_string(),
+            account_id: proof.account_id_hex(),
+            public_key: proof.public_key_hex(),
+            signature: proof.signature_hex(),
+            seed_phrase: phrase.to_string(),
+        },
+        None => RpcNodeLink {
+            linked: false,
+            address: String::new(),
+            account_id: String::new(),
+            public_key: String::new(),
+            signature: String::new(),
+            seed_phrase: String::new(),
+        },
+    }
+}
+
 fn load_security_roster(store: &RocksDbChainStore) -> Vec<rsc_monetary::SecuritySeat> {
-    let Ok(Some(bytes)) = store.database().get(ColumnFamily::Default, SECURITY_SEATS_KEY) else {
+    let Ok(Some(bytes)) = store
+        .database()
+        .get(ColumnFamily::Default, SECURITY_SEATS_KEY)
+    else {
         return Vec::new();
     };
     serde_json::from_slice(bytes.as_bytes()).unwrap_or_default()
@@ -1079,10 +1187,7 @@ fn active_security_seats(
     } else if roster.is_empty() {
         committee
     } else {
-        let ids: Vec<_> = committee
-            .iter()
-            .flat_map(|seat| seat.accounts())
-            .collect();
+        let ids: Vec<_> = committee.iter().flat_map(|seat| seat.accounts()).collect();
         let matched: Vec<_> = roster
             .iter()
             .filter(|seat| seat.accounts().iter().any(|account| ids.contains(account)))
@@ -1094,6 +1199,38 @@ fn active_security_seats(
             matched
         }
     }
+}
+
+fn block_miners(
+    store: &RocksDbChainStore,
+    genesis_timestamp: u64,
+    settled_days: u64,
+    through_day: u64,
+) -> Result<Vec<AccountId>, String> {
+    let mut miners = Vec::new();
+    let Some(mut hash) = store
+        .get_canonical_tip()
+        .map_err(|err| err.to_string())?
+    else {
+        return Ok(miners);
+    };
+    for _ in 0..1_000_000 {
+        let block = store
+            .get_block(&hash)
+            .map_err(|err| err.to_string())?
+            .ok_or("bloque ausente")?;
+        let day = rsc_monetary::chain_day(genesis_timestamp, block.header.timestamp.0);
+        if day > settled_days && day <= through_day && block.header.proposer != AccountId::ZERO {
+            if !miners.contains(&block.header.proposer) {
+                miners.push(block.header.proposer);
+            }
+        }
+        if block.header.height.0 == 0 || day <= settled_days {
+            break;
+        }
+        hash = block.header.previous_block_hash;
+    }
+    Ok(miners)
 }
 
 fn genesis_timestamp_of(store: &RocksDbChainStore, start: BlockHash) -> Result<u64, String> {
@@ -1113,16 +1250,19 @@ fn genesis_timestamp_of(store: &RocksDbChainStore, start: BlockHash) -> Result<u
 
 /// Liquida el subsidio de minería y el 70% de las comisiones del día.
 ///
-/// Cada persona cobra lo mismo: 0,10 RSK al día hasta 900 personas, y
+/// Cobra quien minó un bloque de ese día y sigue ligado: su cuenta es el
+/// `proposer` del bloque y está en el asiento o en `operator.json`. Cada
+/// una de esas personas cobra lo mismo, 0,10 RSK al día hasta 900, y
 /// después una parte de los 90 RSK del día. Un móvil 4/4 son cuatro
-/// personas. Sin gente que cobre, el subsidio de ese día no se emite.
-/// Lo que no se puede entregar se queda en la bóveda de seguridad, no en
-/// el fee pool.
+/// personas. Ligado sin bloque, o bloque sin wallet, no cobra. Sin gente,
+/// el subsidio de ese día no se emite. Lo que no se puede entregar se
+/// queda en la bóveda de seguridad, no en el fee pool.
 fn settle_security(
     state: &State,
     store: &RocksDbChainStore,
     consensus: &ConsensusEngine,
     block_timestamp: u64,
+    data_dir: &str,
 ) -> Result<(), String> {
     let mut runtime = match load_monetary_runtime(store.database().as_ref()) {
         Ok(runtime) => runtime,
@@ -1144,7 +1284,28 @@ fn settle_security(
     if day <= runtime.settled_days {
         return Ok(());
     }
-    let seats = active_security_seats(state, store, consensus);
+    let miners = block_miners(store, runtime.genesis_timestamp, runtime.settled_days, day)?;
+    let mut seats: Vec<_> = active_security_seats(state, store, consensus)
+        .into_iter()
+        .filter(|seat| {
+            seat.accounts()
+                .iter()
+                .any(|account| miners.contains(account))
+        })
+        .collect();
+    if let Some(seat) = operator_seat(data_dir)? {
+        let accounts = seat.accounts();
+        let mined = accounts.iter().any(|account| miners.contains(account));
+        let present = seats.iter().any(|existing| {
+            existing
+                .accounts()
+                .iter()
+                .any(|known| accounts.contains(known))
+        });
+        if mined && !present && seat_is_payable(state, &seat) {
+            seats.push(seat);
+        }
+    }
     let payees = u64::try_from(rsc_monetary::payee_accounts(&seats).len()).unwrap_or(0);
     let mint = runtime.subsidy_due(block_timestamp, payees);
     let fee_pool = derive_account_id(&protocol_fee_pool_key_id());
@@ -1245,25 +1406,25 @@ fn produce_block(
     let parent_height = parent.header.height.0;
     if parent_height + 1 == engine_height {
         let when = next_timestamp(parent.header.timestamp);
-        settle_security(state, store, consensus, when.0)?;
+        settle_security(state, store, consensus, when.0, "")?;
         let opening = wallets
             .lock()
             .map_err(|err| err.to_string())?
             .front()
             .cloned();
         if let Some(opening) = opening {
-            match commit_created(state, store, &opening) {
+            match commit_created(state, store, &opening, AccountId::ZERO) {
                 Ok(()) => {
                     wallets.lock().map_err(|err| err.to_string())?.pop_front();
                 }
                 Err(err) if err.contains("account already exists") => {
                     wallets.lock().map_err(|err| err.to_string())?.pop_front();
-                    seal_pending(state, store, pool)?;
+                    seal_pending(state, store, pool, AccountId::ZERO)?;
                 }
                 Err(err) => return Err(err),
             }
         } else {
-            seal_pending(state, store, pool)?;
+            seal_pending(state, store, pool, AccountId::ZERO)?;
         }
     } else if parent_height != engine_height {
         return Err("altura distinta".into());
@@ -1283,17 +1444,24 @@ fn produce_block(
     Ok(engine_height)
 }
 
-#[cfg(test)]
-fn seal_pending(state: &State, store: &RocksDbChainStore, pool: &Mempool) -> Result<(), String> {
+fn seal_pending(
+    state: &State,
+    store: &RocksDbChainStore,
+    pool: &Mempool,
+    proposer: AccountId,
+) -> Result<(), String> {
     if pool.ready_transactions(1).is_empty() {
-        seal_empty(state, store)
+        seal_empty(state, store, proposer)
     } else {
-        commit_ready(state, store, pool)
+        commit_ready(state, store, pool, proposer)
     }
 }
 
-#[cfg(test)]
-fn seal_empty(state: &State, store: &RocksDbChainStore) -> Result<(), String> {
+fn seal_empty(
+    state: &State,
+    store: &RocksDbChainStore,
+    proposer: AccountId,
+) -> Result<(), String> {
     let root = state.state_root().map_err(|err| err.to_string())?;
     let version = state.version().map_err(|err| err.to_string())?;
     let ledger_root = rebuild_ledger(store)?.root();
@@ -1318,7 +1486,7 @@ fn seal_empty(state: &State, store: &RocksDbChainStore) -> Result<(), String> {
             timestamp: next_timestamp(parent.header.timestamp),
             transactions_root: Hash::ZERO,
             state_root: Hash(*root.as_bytes()),
-            proposer: AccountId::ZERO,
+            proposer,
         },
         transactions: Vec::new(),
     };
@@ -1355,6 +1523,89 @@ fn seal_empty(state: &State, store: &RocksDbChainStore) -> Result<(), String> {
         return Err("ledger distinto".into());
     }
     Ok(())
+}
+
+fn settlement_engine(store: &RocksDbChainStore) -> Result<ConsensusEngine, String> {
+    let tip = store
+        .get_canonical_tip()
+        .map_err(|err| err.to_string())?
+        .ok_or("falta tip")?;
+    let block = store
+        .get_block(&tip)
+        .map_err(|err| err.to_string())?
+        .ok_or("bloque ausente")?;
+    let signer = rsc_crypto::PrivateKey::from_bytes(&[0u8; 32]).map_err(|err| err.to_string())?;
+    ConsensusEngine::new(
+        ConsensusConfig {
+            committee_size: 1,
+            epoch_length: 1,
+            min_validator_weight: 1,
+            max_validator_weight: 1,
+            min_validators_for_distributed: 1,
+        },
+        ValidatorSet {
+            validators: vec![ValidatorRecord {
+                id: AccountId::ZERO,
+                owner_key_id: signer.key_id(),
+                owner_public_key: signer.public_key(),
+                voting_power: 1,
+                participation_score: ParticipationScore(0),
+                eligible: true,
+            }],
+            mode: NetworkMode::Bootstrap,
+        },
+        Hash::ZERO,
+        AccountId::ZERO,
+        block.header.height.0,
+    )
+    .map_err(|err| err.to_string())
+}
+
+/// Sella un bloque y liquida el día. Solo corre con la wallet de `operator.json`:
+/// esa cuenta es el proposer y es quien puede cobrar. Sin wallet no hay bloque.
+fn extend_linked_chain(
+    state: &State,
+    store: &RocksDbChainStore,
+    pool: &Mempool,
+    wallets: &Mutex<VecDeque<WalletOpening>>,
+    data_dir: &str,
+) -> Result<(), String> {
+    let Some(seat) = operator_seat(data_dir)? else {
+        return Ok(());
+    };
+    let proposer = seat.accounts().into_iter().next().unwrap_or(AccountId::ZERO);
+    if proposer == AccountId::ZERO {
+        return Ok(());
+    }
+    let opening = wallets
+        .lock()
+        .map_err(|err| err.to_string())?
+        .front()
+        .cloned();
+    if let Some(opening) = opening {
+        match commit_created(state, store, &opening, proposer) {
+            Ok(()) => {
+                wallets.lock().map_err(|err| err.to_string())?.pop_front();
+            }
+            Err(err) if err.contains("account already exists") => {
+                wallets.lock().map_err(|err| err.to_string())?.pop_front();
+                seal_pending(state, store, pool, proposer)?;
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        seal_pending(state, store, pool, proposer)?;
+    }
+    let engine = settlement_engine(store)?;
+    let tip = store
+        .get_canonical_tip()
+        .map_err(|err| err.to_string())?
+        .ok_or("falta tip")?;
+    let block = store
+        .get_block(&tip)
+        .map_err(|err| err.to_string())?
+        .ok_or("bloque ausente")?;
+    settle_security(state, store, &engine, block.header.timestamp.0, data_dir)
 }
 
 fn next_timestamp(parent: Timestamp) -> Timestamp {
@@ -1439,6 +1690,7 @@ fn verify_vote_signature(vote: &Vote) -> Result<(), String> {
     .map_err(|err| err.to_string())
 }
 
+#[cfg(test)]
 fn accept_prepare_quorum(
     consensus: &mut ConsensusEngine,
     vote: &Vote,
@@ -1463,6 +1715,7 @@ fn accept_prepare_quorum(
     checked_certificate(consensus, vote, VotePhase::Prepare)
 }
 
+#[cfg(test)]
 fn accept_precommit_quorum(
     consensus: &mut ConsensusEngine,
     vote: &Vote,
@@ -1487,6 +1740,7 @@ fn accept_precommit_quorum(
     checked_certificate(consensus, vote, VotePhase::PreCommit)
 }
 
+#[cfg(test)]
 fn accept_commit(consensus: &mut ConsensusEngine, vote: &Vote) -> Result<FinalityProof, String> {
     let event = consensus
         .receive_vote(vote.clone())
@@ -1518,6 +1772,7 @@ fn accept_commit(consensus: &mut ConsensusEngine, vote: &Vote) -> Result<Finalit
     Ok(proof)
 }
 
+#[cfg(test)]
 fn apply_finalized(
     state: &State,
     store: &RocksDbChainStore,
@@ -1713,6 +1968,7 @@ fn read_array<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N], String> {
     head.try_into().map_err(|_| "invalid finality".into())
 }
 
+#[cfg(test)]
 fn checked_certificate(
     consensus: &ConsensusEngine,
     vote: &Vote,
@@ -1754,7 +2010,10 @@ struct NodeRpc {
     rpc_endpoints: Vec<RpcEndpoint>,
     names: Arc<names::NameBook>,
     outbound: Arc<Mutex<Option<NetworkHandle>>>,
+    #[allow(dead_code)]
     committee: bool,
+    operator_path: PathBuf,
+    operator: Mutex<Option<rsc_wallet::operator::OperatorProof>>,
 }
 
 #[cfg(test)]
@@ -1773,6 +2032,7 @@ fn rpc_context(
         pool,
         Arc::new(Mutex::new(None)),
         true,
+        None,
     )
     .0
 }
@@ -1785,6 +2045,7 @@ fn shared_chain(
     pool: Arc<Mempool>,
     outbound: Arc<Mutex<Option<NetworkHandle>>>,
     committee: bool,
+    operator: Option<rsc_wallet::operator::OperatorProof>,
 ) -> (
     RpcContext,
     Arc<Mutex<ChainBody>>,
@@ -1810,6 +2071,8 @@ fn shared_chain(
         names,
         outbound,
         committee,
+        operator_path: operator_path(&config.data_dir),
+        operator: Mutex::new(operator),
     });
     let context = RpcContext::new(
         Arc::clone(&node) as Arc<dyn NodeService>,
@@ -1842,7 +2105,12 @@ fn p2p_config(config: &Config) -> Result<NetworkConfig, String> {
     let mut network = NetworkConfig {
         network_id: config.network_id.clone(),
         chain_id: rsc_core::ChainId(config.chain_id),
-        listen_addresses: vec![default_p2p_listen()?],
+        listen_addresses: vec![config
+            .p2p_listen
+            .as_deref()
+            .map(|raw| raw.parse().map_err(|_| "escucha p2p inválida".to_string()))
+            .transpose()?
+            .unwrap_or(default_p2p_listen()?)],
         bootstrap_peers: peers.clone(),
         discovery: DiscoveryConfig::for_network(&config.network_id, peers)
             .map_err(|err| err.to_string())?,
@@ -1867,6 +2135,21 @@ fn apply_public_relay(network: &mut NetworkConfig) -> Result<(), String> {
             network.relay_client = Some(addr);
         }
     }
+    if let Ok(alts) = std::env::var("RSC_P2P_RELAY_ALT") {
+        for part in alts.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let addr: rsc_p2p::Multiaddr = part
+                .parse()
+                .map_err(|_| "RSC_P2P_RELAY_ALT inválida".to_string())?;
+            if rsc_p2p::discovery::peer_id_from_multiaddr(&addr).is_none() {
+                return Err("RSC_P2P_RELAY_ALT necesita /p2p/<id>".into());
+            }
+            network.relay_fallbacks.push(addr);
+        }
+    }
     Ok(())
 }
 
@@ -1884,7 +2167,7 @@ fn peers_of(data_dir: &str, extra: &[String]) -> Vec<String> {
     let path = std::path::Path::new(data_dir).join("peers.txt");
     if let Ok(text) = std::fs::read_to_string(path) {
         for line in text.lines() {
-            let line = line.trim();
+            let line = line.split('\t').next().unwrap_or("").trim();
             if !line.is_empty() && !peers.iter().any(|known| known == line) {
                 peers.push(line.to_string());
             }
@@ -1902,19 +2185,59 @@ fn peers_of(data_dir: &str, extra: &[String]) -> Vec<String> {
     peers
 }
 
-fn bootstrap_peers(config: &Config) -> Result<Vec<rsc_p2p::BootstrapPeer>, String> {
+fn alternate_peers() -> Vec<String> {
     let mut peers = Vec::new();
-    for raw in known_peer_addrs(config) {
+    #[cfg(not(test))]
+    if let Ok(bootstrap) = std::env::var("RSC_P2P_BOOTSTRAP_ALT") {
+        for part in bootstrap.split(',') {
+            let part = part.trim();
+            if !part.is_empty() && !peers.iter().any(|known| known == part) {
+                peers.push(part.to_string());
+            }
+        }
+    }
+    peers
+}
+
+fn genesis_announcement(path: Option<&str>) -> String {
+    let Some(path) = path else {
+        return String::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let Ok(genesis) = serde_json::from_str::<Genesis>(&text) else {
+        return String::new();
+    };
+    match genesis.genesis_hash() {
+        Ok(hash) => encode_hex(hash.0.as_bytes()),
+        Err(_) => String::new(),
+    }
+}
+
+fn load_optional_genesis(config: &Config) -> Option<Genesis> {
+    let path = config.genesis.as_deref()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn bootstrap_peers(config: &Config) -> Result<Vec<rsc_p2p::BootstrapPeer>, String> {
+    bootstrap_peers_from(&known_peer_addrs(config))
+}
+
+fn bootstrap_peers_from(addrs: &[String]) -> Result<Vec<rsc_p2p::BootstrapPeer>, String> {
+    let mut peers = Vec::new();
+    for raw in addrs {
         let addr: rsc_p2p::Multiaddr = raw.parse().map_err(|_| format!("par inválido {raw}"))?;
         let peer_id = rsc_p2p::discovery::peer_id_from_multiaddr(&addr)
             .ok_or_else(|| format!("el par necesita /p2p/<id>: {raw}"))?;
-        peers.push(
-            rsc_p2p::BootstrapPeer::new(peer_id, vec![addr]).map_err(|err| err.to_string())?,
-        );
+        peers
+            .push(rsc_p2p::BootstrapPeer::new(peer_id, vec![addr]).map_err(|err| err.to_string())?);
     }
     Ok(peers)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn remember_peer(data_dir: &str, addr: &rsc_p2p::Multiaddr) {
     if !matches!(
         rsc_p2p::presence::classify(addr),
@@ -1943,13 +2266,33 @@ fn reachable_listen(addr: &rsc_p2p::Multiaddr, peer: rsc_p2p::PeerId) -> String 
     } else {
         format!("{addr}/p2p/{peer}")
     };
-    let lan = local_ipv4().map(|ip| ip.to_string());
-    match lan {
+    if let Some(ip) = public_ipv4() {
+        if let Some(start) = with_peer.find("/ip4/") {
+            let rest = &with_peer[start + 5..];
+            if let Some(end) = rest.find('/') {
+                return format!(
+                    "{}/ip4/{ip}{}",
+                    &with_peer[..start],
+                    &rest[end..]
+                );
+            }
+        }
+    }
+    match local_ipv4().map(|ip| ip.to_string()) {
         Some(ip) if with_peer.contains("/ip4/0.0.0.0/") => {
             with_peer.replace("/ip4/0.0.0.0/", &format!("/ip4/{ip}/"))
         }
         _ => with_peer,
     }
+}
+
+/// `RSC_PUBLIC_IP` es la IPv4 del droplet. Dentro de Docker la IP local es la
+/// del contenedor y los demás nodos no pueden marcarla.
+fn public_ipv4() -> Option<String> {
+    let raw = std::env::var("RSC_PUBLIC_IP").ok()?;
+    let raw = raw.trim();
+    raw.parse::<std::net::Ipv4Addr>().ok()?;
+    Some(raw.to_string())
 }
 
 fn local_ipv4() -> Option<std::net::Ipv4Addr> {
@@ -1981,10 +2324,11 @@ async fn start_p2p_with_key(
             Some(NetworkEvent::ListeningStarted) => listening = true,
             Some(NetworkEvent::ListeningAddressAdded(addr)) => {
                 bound = true;
-                println!(
-                    "nodo en la red {}",
-                    reachable_listen(&addr, network.local_peer_id())
-                );
+                let announced = reachable_listen(&addr, network.local_peer_id());
+                println!("nodo en la red {announced}");
+                if let Ok(path) = std::env::var("RSC_PEER_FILE") {
+                    let _ = std::fs::write(path, format!("{announced}\n"));
+                }
                 let _ = std::io::Write::flush(&mut std::io::stdout());
             }
             Some(_) => {}
@@ -2000,6 +2344,7 @@ async fn stop_p2p(network: &mut RscNetwork) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn observe_gossip(
     pool: &Mempool,
     handle: &NetworkHandle,
@@ -2095,13 +2440,25 @@ fn rpc_probe_addr(bind: SocketAddr) -> SocketAddr {
     }
 }
 
+fn ensure_local_port_free(bind: SocketAddr) -> Result<(), String> {
+    match std::net::TcpListener::bind(bind) {
+        Ok(listener) => {
+            drop(listener);
+            Ok(())
+        }
+        Err(err) => Err(format!(
+            "{bind} ya está en uso ({err}). Esta computadora ya tiene un nodo abierto. Para probar rsc-node, ábrelo en otra computadora."
+        )),
+    }
+}
+
 async fn wait_rpc(
     rpc: &mut tokio::task::JoinHandle<Result<(), String>>,
     bind: SocketAddr,
 ) -> Result<(), String> {
     let probe = rpc_probe_addr(bind);
     loop {
-        if tokio::net::TcpStream::connect(probe).await.is_ok() {
+        if tokio::net::TcpStream::connect(probe).await.is_ok() && !rpc.is_finished() {
             return Ok(());
         }
         if rpc.is_finished() {
@@ -2163,6 +2520,7 @@ fn spawn_node_announcer(
     rpc_public_url: Option<String>,
     probe: String,
     data_dir: &str,
+    genesis_hash: String,
 ) -> Option<rsc_registry::AnnouncerHandle> {
     let Some(registry_url) = registry_endpoint(registry_flag) else {
         eprintln!("anuncio desactivado");
@@ -2187,6 +2545,9 @@ fn spawn_node_announcer(
         heartbeat_secs: 15,
         ttl_secs: 45,
         host_allowlist: rsc_registry::validate::host_allowlist_from_env(),
+        genesis_hash,
+        block_height: 0,
+        finalized_height: 0,
     };
     match rsc_registry::spawn_announcer(config) {
         Ok(handle) => Some(handle),
@@ -2210,17 +2571,50 @@ fn serve_rpc(
     consensus: Option<ConsensusEngine>,
     pool: Arc<Mempool>,
 ) -> Result<(), String> {
-    let p2p = p2p_config(config)?;
-    let peer_addrs = known_peer_addrs(config);
+    let genesis = load_optional_genesis(config);
+    let mut mesh = mesh::Mesh::open(
+        &config.data_dir,
+        known_peer_addrs(config),
+        alternate_peers(),
+        genesis,
+    );
+    let mut p2p = p2p_config(config)?;
+    let ordered = bootstrap_peers_from(&mesh.dial_targets())?;
+    p2p.discovery = rsc_p2p::DiscoveryConfig::for_network(&p2p.network_id, ordered.clone())
+        .map_err(|err| err.to_string())?;
+    p2p.bootstrap_peers = ordered;
+    p2p.validate().map_err(|err| err.to_string())?;
     let rpc_config = RpcConfig {
         bind_address: config.rpc_bind,
         allowed_origins: config.rpc_cors.clone(),
         ..RpcConfig::default()
     };
     let bind = rpc_config.bind_address;
+    ensure_local_port_free(bind)?;
+    if config.p2p_listen.is_none() {
+        ensure_local_port_free("0.0.0.0:9000".parse().map_err(|_| "puerto p2p inválido")?)?;
+    }
     let outbound = Arc::new(Mutex::new(None));
     let committee = consensus.is_some();
-    let (context, chain, _wallets) = shared_chain(
+    let operator_file = operator_path(&config.data_dir);
+    let mut operator = load_operator(&operator_file)?;
+    let mut first_opening = None;
+    if config.join_public && operator.is_none() {
+        let (wallet, proof) = rsc_wallet::operator::OperatorProof::create()
+            .map_err(|err| err.to_string())?;
+        save_operator(&operator_file, &proof)?;
+        let phrase_path = std::path::Path::new(&config.data_dir).join("frase.txt");
+        std::fs::write(&phrase_path, wallet.seed_phrase()).map_err(|err| err.to_string())?;
+        println!("wallet {}", proof.address());
+        println!("frase {}", wallet.seed_phrase());
+        println!("guardada en {}", phrase_path.display());
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        if let Ok(opening) = creation_transaction(&wallet) {
+            first_opening = Some(opening);
+        }
+        operator = Some(proof);
+    }
+    let (context, chain, wallets) = shared_chain(
         config,
         state,
         store,
@@ -2228,14 +2622,20 @@ fn serve_rpc(
         Arc::clone(&pool),
         Arc::clone(&outbound),
         committee,
+        operator,
     );
+    if let Some(opening) = first_opening {
+        if let Ok(mut queue) = wallets.lock() {
+            queue.push_back(opening);
+        }
+    }
     let server = RpcServer::new(context, rpc_config);
     let data_dir = config.data_dir.clone();
     let registry_flag = config.registry_url.clone();
     let network_id = config.network_id.clone();
     let chain_id = config.chain_id;
     let rpc_public_url = config.rpc_public_url.clone();
-    let extra_peers = config.p2p_peers.clone();
+    let announced_genesis = genesis_announcement(config.genesis.as_deref());
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -2245,6 +2645,8 @@ fn serve_rpc(
                 tokio::spawn(async move { server.run().await.map_err(|err| err.to_string()) });
             wait_rpc(&mut rpc, bind).await?;
             eprintln!("rpc bind {bind} GET /health GET /network GET /swap POST /rpc");
+            let peer_file = std::path::Path::new(&data_dir).join("peer.txt");
+            std::env::set_var("RSC_PEER_FILE", &peer_file);
             let key_path = std::path::Path::new(&data_dir).join("p2p.key");
             let (_, keypair) = match LocalPeerIdentity::load_or_create(&key_path) {
                 Ok(loaded) => loaded,
@@ -2261,11 +2663,7 @@ fn serve_rpc(
             if let Ok(mut slot) = outbound.lock() {
                 *slot = Some(network.handle().clone());
             }
-            for peer in peer_addrs {
-                if let Ok(addr) = peer.parse() {
-                    let _ = network.handle().dial(addr);
-                }
-            }
+            let genesis_hash = announced_genesis;
             let mut announcer = spawn_node_announcer(
                 &identity_protobuf,
                 network.local_peer_id().to_string(),
@@ -2275,7 +2673,10 @@ fn serve_rpc(
                 rpc_public_url,
                 health_probe(bind),
                 &data_dir,
+                genesis_hash.clone(),
             );
+            let produce = std::env::var("RSC_BLOCK_PRODUCER").ok().as_deref() == Some("1");
+            let wallets = Arc::clone(&wallets);
             let mut tick =
                 tokio::time::interval(std::time::Duration::from_secs(BLOCK_INTERVAL_SECS));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2294,22 +2695,6 @@ fn serve_rpc(
                     }
                     event = network.next_event() => {
                         match event {
-                            Some(NetworkEvent::PeerConnected(peer)) => {
-                                println!("par conectado {peer}");
-                                let _ = std::io::Write::flush(&mut std::io::stdout());
-                            }
-                            Some(NetworkEvent::PeerDisconnected(peer)) => {
-                                println!("par desconectado {peer}");
-                                let _ = std::io::Write::flush(&mut std::io::stdout());
-                                let marker = format!("/p2p/{peer}");
-                                for raw in peers_of(&data_dir, &extra_peers) {
-                                    if raw.contains(&marker) {
-                                        if let Ok(addr) = raw.parse() {
-                                            let _ = network.handle().dial(addr);
-                                        }
-                                    }
-                                }
-                            }
                             Some(NetworkEvent::Presence(note)) => {
                                 if let Some(handle) = announcer.as_ref() {
                                     if note == "presence private" || note == "presence unknown" {
@@ -2322,18 +2707,9 @@ fn serve_rpc(
                                     }
                                 }
                             }
-                            Some(NetworkEvent::DiscoveryEvent(rsc_p2p::DiscoveryEvent::AddressDiscovered { peer_id, address })) => {
-                                let announced = if rsc_p2p::discovery::peer_id_from_multiaddr(&address).is_some() {
-                                    address
-                                } else {
-                                    format!("{address}/p2p/{peer_id}").parse().unwrap_or(address)
-                                };
-                                remember_peer(&data_dir, &announced);
+                            Some(event) => {
+                                mesh.handle(&pool, network.handle(), &chain, committee, event);
                             }
-                            Some(NetworkEvent::GossipMessageReceived { topic, data, message_id, .. }) => {
-                                observe_gossip(&pool, network.handle(), &chain, committee, topic, &data, message_id);
-                            }
-                            Some(_) => {}
                             None => {
                                 release_announcer(&mut announcer);
                                 return Err("p2p cerrado".into());
@@ -2345,7 +2721,35 @@ fn serve_rpc(
                             Ok(body) => body,
                             Err(err) => return Err(err.to_string()),
                         };
+                        if let Some(handle) = announcer.as_ref() {
+                            let height = tip_block(&body.store)
+                                .map(|block| block.header.height.0)
+                                .unwrap_or(0);
+                            let finalized = match body.consensus.as_ref() {
+                                Some(engine) => {
+                                    let committee = engine.state().committee.clone();
+                                    load_finality(&body.store, &committee)
+                                        .ok()
+                                        .flatten()
+                                        .map(|proof| proof.finalized_height)
+                                        .unwrap_or(0)
+                                }
+                                None => 0,
+                            };
+                            handle.set_progress(&genesis_hash, height, finalized);
+                        }
                         let _ = refresh_security_roster(&body.store, &data_dir);
+                        if produce {
+                            if let Err(err) = extend_linked_chain(
+                                &body.state,
+                                &body.store,
+                                &pool,
+                                &wallets,
+                                &data_dir,
+                            ) {
+                                eprintln!("sello: {err}");
+                            }
+                        }
                     }
                 }
             }
@@ -2830,6 +3234,93 @@ impl NodeService for NodeRpc {
         ready(response)
     }
 
+    fn node_link(&self) -> ServiceFut<'_, RpcNodeLink> {
+        let guard = match self.operator.lock() {
+            Ok(guard) => guard,
+            Err(_) => return failed(ServiceError::Internal),
+        };
+        ready(link_response(guard.as_ref(), ""))
+    }
+
+    fn create_node_link(&self) -> ServiceFut<'_, RpcNodeLink> {
+        let mut guard = match self.operator.lock() {
+            Ok(guard) => guard,
+            Err(_) => return failed(ServiceError::Internal),
+        };
+        if guard.is_some() {
+            return failed(ServiceError::InvalidState);
+        }
+        let (wallet, proof) = match rsc_wallet::operator::OperatorProof::create() {
+            Ok(pair) => pair,
+            Err(_) => return failed(ServiceError::Internal),
+        };
+        if save_operator(&self.operator_path, &proof).is_err() {
+            return failed(ServiceError::Internal);
+        }
+        let phrase = wallet.seed_phrase().to_string();
+        if let Ok(opening) = creation_transaction(&wallet) {
+            offer_account(self, opening);
+        }
+        let response = link_response(Some(&proof), &phrase);
+        *guard = Some(proof);
+        ready(response)
+    }
+
+    fn link_node_phrase(&self, phrase: &str) -> ServiceFut<'_, RpcNodeLink> {
+        let mut guard = match self.operator.lock() {
+            Ok(guard) => guard,
+            Err(_) => return failed(ServiceError::Internal),
+        };
+        let (wallet, proof) = match rsc_wallet::operator::OperatorProof::from_phrase(phrase) {
+            Ok(pair) => pair,
+            Err(_) => return failed(ServiceError::InvalidState),
+        };
+        if let Some(existing) = guard.as_ref() {
+            if existing.address() == proof.address() {
+                return ready(link_response(Some(existing), ""));
+            }
+            return failed(ServiceError::InvalidState);
+        }
+        if save_operator(&self.operator_path, &proof).is_err() {
+            return failed(ServiceError::Internal);
+        }
+        if let Ok(opening) = creation_transaction(&wallet) {
+            offer_account(self, opening);
+        }
+        let response = link_response(Some(&proof), "");
+        *guard = Some(proof);
+        ready(response)
+    }
+
+    fn link_node_proof(
+        &self,
+        address: &str,
+        public_key: &str,
+        signature: &str,
+    ) -> ServiceFut<'_, RpcNodeLink> {
+        let mut guard = match self.operator.lock() {
+            Ok(guard) => guard,
+            Err(_) => return failed(ServiceError::Internal),
+        };
+        let proof =
+            match rsc_wallet::operator::OperatorProof::verify_hex(address, public_key, signature) {
+                Ok(proof) => proof,
+                Err(_) => return failed(ServiceError::InvalidState),
+            };
+        if let Some(existing) = guard.as_ref() {
+            if existing.address() == proof.address() {
+                return ready(link_response(Some(existing), ""));
+            }
+            return failed(ServiceError::InvalidState);
+        }
+        if save_operator(&self.operator_path, &proof).is_err() {
+            return failed(ServiceError::Internal);
+        }
+        let response = link_response(Some(&proof), "");
+        *guard = Some(proof);
+        ready(response)
+    }
+
     fn register_named_wallet(
         &self,
         name: &str,
@@ -2884,7 +3375,8 @@ impl NodeService for NodeRpc {
             Ok(record) => record,
             Err(()) => return failed(ServiceError::NotFound),
         };
-        let password_ok = record.password_hash.is_empty() || names::password_matches(&record, password);
+        let password_ok =
+            record.password_hash.is_empty() || names::password_matches(&record, password);
         if !password_ok {
             return failed(ServiceError::InvalidState);
         }
@@ -3327,6 +3819,7 @@ fn parse_args_with_rpc_env(
     let mut rpc_public_url = None;
     let mut rpc_seeds = Vec::new();
     let mut p2p_peers = Vec::new();
+    let mut p2p_listen = None;
     let mut registry_url = None;
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
@@ -3361,6 +3854,12 @@ fn parse_args_with_rpc_env(
                     return Err("el par necesita /p2p/<id>".into());
                 }
                 p2p_peers.push(value);
+            }
+            "--listen" => {
+                if value.is_empty() || p2p_listen.is_some() {
+                    return Err("listen inválida".into());
+                }
+                p2p_listen = Some(value);
             }
             "--registry-url" => {
                 let url = value.trim().trim_end_matches('/').to_string();
@@ -3413,13 +3912,35 @@ fn parse_args_with_rpc_env(
             }
         }
     }
-    let rpc_bind = match rpc_bind {
+    let bind_was_set = rpc_bind.is_some()
+        || rpc_bind_env
+            .map(|value| !value.is_empty())
+            .unwrap_or(false);
+    let mut rpc_bind = match rpc_bind {
         Some(addr) => addr,
         None => match rpc_bind_env.filter(|value| !value.is_empty()) {
             Some(value) => parse_rpc_bind(value)?,
             None => default_rpc_bind(),
         },
     };
+    let join_public =
+        data_dir.is_none() && network_id.is_none() && chain_id.is_none() && genesis.is_none();
+    if join_public {
+        data_dir = Some(default_data_dir()?);
+        network_id = Some("rsc-public".into());
+        chain_id = Some(3);
+        if !bind_was_set {
+            rpc_bind = "0.0.0.0:8545"
+                .parse()
+                .map_err(|_| "puerto de las apps inválido".to_string())?;
+        }
+        if rpc_seeds.is_empty() {
+            rpc_seeds.push(PUBLIC_RPC.into());
+        }
+        if rpc_cors.is_empty() {
+            rpc_cors.push(PUBLIC_ORIGIN.into());
+        }
+    }
     Ok(Config {
         data_dir: data_dir.ok_or("falta data-dir")?,
         network_id: network_id.ok_or("falta network-id")?,
@@ -3431,8 +3952,70 @@ fn parse_args_with_rpc_env(
         rpc_public_url,
         rpc_seeds,
         p2p_peers,
+        p2p_listen,
         registry_url,
+        join_public,
     })
+}
+
+fn default_data_dir() -> Result<String, String> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map_err(|_| "falta el directorio del usuario".to_string())?;
+    Ok(std::path::Path::new(&home)
+        .join(".rsc-chain")
+        .join("data")
+        .to_string_lossy()
+        .into_owned())
+}
+
+/// Génesis de la red pública y, si responde, la dirección del primer nodo.
+fn prepare_public_join(config: &mut Config) -> Result<(), String> {
+    std::fs::create_dir_all(&config.data_dir).map_err(|err| err.to_string())?;
+    let genesis_path = std::path::Path::new(&config.data_dir).join("genesis.json");
+    if !genesis_path.exists() {
+        std::fs::write(&genesis_path, EMBEDDED_GENESIS).map_err(|err| err.to_string())?;
+    }
+    config.genesis = Some(genesis_path.to_string_lossy().into_owned());
+    if let Some(ip) = public_ipv4().or_else(|| local_ipv4().map(|ip| ip.to_string())) {
+        let own = format!("http://{ip}:{}/rpc", config.rpc_bind.port());
+        config.rpc_public_url = Some(own.clone());
+        if !config.rpc_seeds.iter().any(|seed| seed == &own) {
+            config.rpc_seeds.insert(0, own);
+        }
+    }
+    if config.p2p_peers.is_empty() {
+        if let Some(peer) = fetch_public_peer() {
+            eprintln!("primer nodo {peer}");
+            config.p2p_peers.push(peer);
+        } else {
+            eprintln!("el primer nodo todavía no responde en {PUBLIC_PEER_URL}");
+        }
+    }
+    Ok(())
+}
+
+fn fetch_public_peer() -> Option<String> {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::Duration;
+    let address = "rpc.reeskova-chain.xyz:80".to_socket_addrs().ok()?.next()?;
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    stream
+        .write_all(
+            b"GET /peer HTTP/1.0\r\nHost: rpc.reeskova-chain.xyz\r\nConnection: close\r\n\r\n",
+        )
+        .ok()?;
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf).ok()?;
+    let body = buf.split("\r\n\r\n").nth(1)?.trim();
+    let line = body.lines().next()?.trim();
+    if line.contains("/ip4/") && line.contains("/p2p/") {
+        Some(line.to_string())
+    } else {
+        None
+    }
 }
 
 /// Arma el directorio RPC: public-url + seeds CLI/env + `data_dir/rpc-seeds.json`.
@@ -3667,15 +4250,15 @@ mod tests {
         let err = parse_args(args(&[
             "--data-dir",
             "/tmp/rsc",
-            "--listen",
-            "/ip4/127.0.0.1/tcp/0",
+            "--nope",
+            "1",
             "--network-id",
             "devnet",
             "--chain-id",
             "3",
         ]))
         .unwrap_err();
-        assert_eq!(err, "argumento desconocido --listen");
+        assert_eq!(err, "argumento desconocido --nope");
     }
 
     fn config_at(path: &str, network_id: &str, chain_id: u32) -> super::Config {
@@ -3690,7 +4273,9 @@ mod tests {
             rpc_public_url: None,
             rpc_seeds: Vec::new(),
             p2p_peers: Vec::new(),
+            p2p_listen: None,
             registry_url: None,
+            join_public: false,
         }
     }
 
@@ -4039,7 +4624,7 @@ mod tests {
 
         let outsider_tx = rsc_amm::native::sign_amm_tx(out_id, 0, &create, &out_sk).unwrap();
         let bad = pool.insert(outsider_tx.canonical_bytes()).unwrap();
-        let err = super::commit_ready(&state, &store, &pool).unwrap_err();
+        let err = super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap_err();
         assert!(
             err.contains("permissionless") || err.contains("disabled"),
             "unexpected reject: {err}"
@@ -4050,7 +4635,7 @@ mod tests {
 
         let gov_tx = rsc_amm::native::sign_amm_tx(gov_id, 0, &create, &gov_sk).unwrap();
         pool.insert(gov_tx.canonical_bytes()).unwrap();
-        super::commit_ready(&state, &store, &pool).unwrap();
+        super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
         let pool_id =
             rsc_amm::PoolIdentity::new(rsc_amm::AssetId(asset_a), rsc_amm::AssetId(asset_b), fee)
                 .unwrap()
@@ -4111,7 +4696,7 @@ mod tests {
                 .canonical_bytes(),
         )
         .unwrap();
-        super::commit_ready(&state, &store, &pool).unwrap();
+        super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
 
         let mut config = config_at(&path, "devnet", 3);
         config.genesis = Some(
@@ -4188,7 +4773,7 @@ mod tests {
                 .canonical_bytes(),
         )
         .unwrap();
-        super::commit_ready(&state, &store, &pool).unwrap();
+        super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
 
         let activate = rsc_amm::native::AmmInstruction::ActivatePool { pool_id };
         pool.insert(
@@ -4197,7 +4782,7 @@ mod tests {
                 .canonical_bytes(),
         )
         .unwrap();
-        super::commit_ready(&state, &store, &pool).unwrap();
+        super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
 
         let amm_store = runtime.load_store().unwrap();
         let on_chain = amm_store.pools.get_pool(&pool_id).unwrap();
@@ -4298,7 +4883,7 @@ mod tests {
                 .canonical_bytes(),
         )
         .unwrap();
-        super::commit_ready(&state, &store, &pool).unwrap();
+        super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
         let paused_root = state.state_root().unwrap();
         let paused_bytes = runtime.load_store().unwrap().pools.to_canonical_bytes();
         let paused = wait(rsc_rpc::methods::dispatch(
@@ -5019,7 +5604,7 @@ mod tests {
             .insert(signed_genesis_transfer(0, 7).canonical_bytes())
             .unwrap();
         assert_eq!(
-            super::commit_ready(&state, &store, &pool).unwrap_err(),
+            super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap_err(),
             "account not found"
         );
         assert_eq!(pool.queue_state(&hash), Some(TransactionQueueState::Ready));
@@ -5045,7 +5630,7 @@ mod tests {
         let signed = signed_to(peer, 0, 7);
         signed.validate(&key.public_key()).unwrap();
         pool.insert(signed.canonical_bytes()).unwrap();
-        super::commit_ready(&state, &store, &pool).unwrap();
+        super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
         let tip = store.get_canonical_tip().unwrap().unwrap();
         let block = store.get_block(&tip).unwrap().unwrap();
         let ledger_root = super::rebuild_ledger(&store).unwrap().root();
@@ -5061,7 +5646,7 @@ mod tests {
         assert_eq!(state.version().unwrap(), version + 1);
         assert_eq!(store.get_children(&genesis_tip).unwrap(), vec![tip]);
         assert!(pool.is_empty());
-        super::commit_ready(&state, &store, &pool).unwrap();
+        super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
         assert_eq!(store.get_canonical_tip().unwrap().unwrap(), tip);
         assert_eq!(state.version().unwrap(), version + 1);
         assert_eq!(consensus.state().height, 1);
@@ -5124,7 +5709,7 @@ mod tests {
         let ledger = super::rebuild_ledger(&store).unwrap();
         let signed = signed_to(peer, 0, 7);
         pool.insert(signed.canonical_bytes()).unwrap();
-        super::commit_ready(&state, &store, &pool).unwrap();
+        super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
         let tip = store.get_canonical_tip().unwrap().unwrap();
         let committed_root = state.state_root().unwrap();
         let committed_version = state.version().unwrap();
@@ -5177,7 +5762,7 @@ mod tests {
         let signed = signed_to(peer, 0, 7);
         let transaction_id = signed.id();
         pool.insert(signed.canonical_bytes()).unwrap();
-        super::commit_ready(&state, &store, &pool).unwrap();
+        super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
         super::align_engine(&state, &store, &mut consensus).unwrap();
         let tip = store.get_canonical_tip().unwrap().unwrap();
         let block_bytes =
@@ -5357,7 +5942,7 @@ mod tests {
         .unwrap();
         assert_eq!(accepted["transaction_hash"], serde_json::json!(tx_id));
         assert_eq!(pool.info().ready_count, 1);
-        super::commit_ready(&state, &store, &pool).unwrap();
+        super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
         super::align_engine(&state, &store, &mut consensus).unwrap();
         let tip = store.get_canonical_tip().unwrap().unwrap();
         let block = store.get_block(&tip).unwrap().unwrap();
@@ -5558,6 +6143,202 @@ mod tests {
             .build()
             .unwrap()
             .block_on(future)
+    }
+
+    fn post_rpc(addr: &str, method: &str, params: &str) -> serde_json::Value {
+        use std::io::{Read, Write};
+        let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut buf = String::new();
+        stream.read_to_string(&mut buf).unwrap();
+        let json = buf.split("\r\n\r\n").nth(1).unwrap();
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn serve_rpc_at(ctx: rsc_rpc::RpcContext, port: u16) {
+        let router = rsc_rpc::RpcServer::new(ctx, rsc_rpc::RpcConfig::default()).router();
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async move {
+                    let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
+                        .await
+                        .unwrap();
+                    axum::serve(listener, router).await.unwrap();
+                });
+        });
+    }
+
+    fn commit_held(
+        node: &(
+            tempfile::TempDir,
+            State,
+            RocksDbChainStore,
+            Arc<rsc_mempool::Mempool>,
+            rsc_consensus::ConsensusEngine,
+            AccountId,
+        ),
+    ) {
+        super::commit_ready(&node.1, &node.2, &node.3, AccountId::ZERO).unwrap();
+    }
+
+    fn align_held(
+        node: &mut (
+            tempfile::TempDir,
+            State,
+            RocksDbChainStore,
+            Arc<rsc_mempool::Mempool>,
+            rsc_consensus::ConsensusEngine,
+            AccountId,
+        ),
+    ) {
+        super::align_engine(&node.1, &node.2, &mut node.4).unwrap();
+    }
+
+    fn wait_port(addr: &str) {
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(addr).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("rpc no abrió {addr}");
+    }
+
+    #[test]
+    fn two_independent_rpcs_query_and_include_only_after_commit() {
+        let ports = [18771u16, 18772];
+        let mut nodes = Vec::new();
+        for port in ports {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_str().unwrap().to_string();
+            let (genesis, peer) = write_pair_genesis(dir.path());
+            let mut config = config_at(&path, "rsc-public", 3);
+            config.genesis = Some(genesis);
+            config.rpc_bind = format!("127.0.0.1:{port}").parse().unwrap();
+            let db = Arc::new(open_database(&config).unwrap());
+            let (state, store) = share_database(db).unwrap();
+            super::ensure_tip(&state, &store, &config).unwrap();
+            let (pool, _execution, consensus) = super::open_services(&store).unwrap();
+            let rpc_state = State::open(store.database()).unwrap();
+            let rpc_store = RocksDbChainStore::from_shared(store.database());
+            let (_pool, _execution, rpc_consensus) = super::open_services(&rpc_store).unwrap();
+            let ctx = super::rpc_context(
+                &config,
+                rpc_state,
+                rpc_store,
+                rpc_consensus,
+                Arc::clone(&pool),
+            );
+            serve_rpc_at(ctx, port);
+            nodes.push((dir, state, store, pool, consensus, peer));
+        }
+        for port in ports {
+            wait_port(&format!("127.0.0.1:{port}"));
+        }
+        let account = rsc_rpc::encode_hex(&derived_account().0);
+        for port in ports {
+            let addr = format!("127.0.0.1:{port}");
+            assert_eq!(post_rpc(&addr, "rsc_chainId", "{}")["result"], "3");
+            let info = &post_rpc(&addr, "rsc_getNodeInfo", "{}")["result"];
+            assert_eq!(info["network_id"], "rsc-public");
+            assert_eq!(info["chain_id"], "3");
+            let status = &post_rpc(&addr, "rsc_getStatus", "{}")["result"];
+            assert!(status["latest_height"].is_u64());
+            assert!(status["finalized_height"].is_u64());
+            assert_eq!(
+                post_rpc(&addr, "rsc_getBlockByHeight", r#"{"height":0}"#)["result"]["height"],
+                0
+            );
+            let read = post_rpc(
+                &addr,
+                "rsc_getAccount",
+                &format!(r#"{{"account":"{account}"}}"#),
+            );
+            assert_eq!(read["result"]["account"], account);
+            assert!(read["result"]["balance"].is_string());
+            assert!(post_rpc(
+                &addr,
+                "rsc_getBalance",
+                &format!(r#"{{"account":"{account}"}}"#)
+            )["result"]["balance"]
+                .is_string());
+            assert!(post_rpc(&addr, "rsc_getValidators", "{}")["result"].is_array());
+            let finality = post_rpc(&addr, "rsc_getFinality", "{}");
+            assert!(finality.get("result").is_none());
+            assert_eq!(finality["error"]["code"], -32005);
+        }
+        let peer = nodes[0].5;
+        let signed = signed_to(peer, 0, 7);
+        let tx_hex = rsc_rpc::encode_hex(&signed.canonical_bytes());
+        let tx_id = rsc_rpc::encode_hex(signed.id().0.as_bytes());
+        for port in ports {
+            let addr = format!("127.0.0.1:{port}");
+            let sent = post_rpc(
+                &addr,
+                "rsc_sendTransaction",
+                &format!(r#"{{"signed_transaction":"{tx_hex}"}}"#),
+            );
+            assert_eq!(sent["result"]["transaction_hash"], tx_id);
+            let seen = post_rpc(
+                &addr,
+                "rsc_getTransaction",
+                &format!(r#"{{"transaction_hash":"{tx_id}"}}"#),
+            );
+            assert!(seen.get("result").is_none());
+            assert_eq!(seen["error"]["code"], -32000);
+        }
+        commit_held(&nodes[0]);
+        let included = post_rpc(
+            "127.0.0.1:18771",
+            "rsc_getTransaction",
+            &format!(r#"{{"transaction_hash":"{tx_id}"}}"#),
+        );
+        assert_eq!(included["result"]["status"], "included");
+        let other = post_rpc(
+            "127.0.0.1:18772",
+            "rsc_getTransaction",
+            &format!(r#"{{"transaction_hash":"{tx_id}"}}"#),
+        );
+        assert_eq!(other["error"]["code"], -32000);
+        commit_held(&nodes[1]);
+        assert_eq!(
+            post_rpc(
+                "127.0.0.1:18772",
+                "rsc_getTransaction",
+                &format!(r#"{{"transaction_hash":"{tx_id}"}}"#),
+            )["result"]["status"],
+            "included"
+        );
+        assert!(post_rpc("127.0.0.1:18771", "rsc_getFinality", "{}")
+            .get("result")
+            .is_none());
+        align_held(&mut nodes[0]);
+        let proof = post_rpc("127.0.0.1:18771", "rsc_getFinality", "{}")["result"].clone();
+        assert!(!proof["prepare"].as_str().unwrap().is_empty());
+        assert!(!proof["precommit"].as_str().unwrap().is_empty());
+        assert!(!proof["commit"].as_str().unwrap().is_empty());
+        let height = proof["finalized_height"].as_u64().unwrap();
+        let block = post_rpc(
+            "127.0.0.1:18771",
+            "rsc_getBlockByHeight",
+            &format!(r#"{{"height":{height}}}"#),
+        );
+        assert_eq!(block["result"]["hash"], proof["finalized_hash"]);
+        assert!(post_rpc("127.0.0.1:18772", "rsc_getFinality", "{}")
+            .get("result")
+            .is_none());
     }
 
     #[test]
@@ -5803,6 +6584,27 @@ mod tests {
     }
 
     #[test]
+    fn an_operator_file_reloads_only_a_valid_proof() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wallet, proof) = rsc_wallet::operator::OperatorProof::create().unwrap();
+        let path = dir.path().join("operator.json");
+        super::save_operator(&path, &proof).unwrap();
+        let loaded = super::load_operator(&path).unwrap().unwrap();
+        assert_eq!(loaded.address(), wallet.address());
+        assert!(
+            super::load_operator(dir.path().join("missing.json").as_path())
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(
+            &path,
+            r#"{"address":"rsc00","public_key":"aa","signature":"bb"}"#,
+        )
+        .unwrap();
+        assert!(super::load_operator(&path).is_err());
+    }
+
+    #[test]
     fn the_chain_generates_a_wallet_and_opens_the_account() {
         let (_dir, state, store) = opened();
         let (pool, _execution, mut consensus) = super::open_services(&store).unwrap();
@@ -5815,6 +6617,7 @@ mod tests {
             Arc::clone(&pool),
             Arc::new(std::sync::Mutex::new(None)),
             true,
+            None,
         );
         let created = wait(rsc_rpc::methods::dispatch(
             &ctx,
@@ -5845,14 +6648,9 @@ mod tests {
                 store,
                 consensus,
             } = &mut *body;
-            let height = super::produce_block(
-                state,
-                store,
-                &pool,
-                consensus.as_mut().unwrap(),
-                &wallets,
-            )
-            .unwrap();
+            let height =
+                super::produce_block(state, store, &pool, consensus.as_mut().unwrap(), &wallets)
+                    .unwrap();
             assert_eq!(height, 1);
         }
         assert!(wallets.lock().unwrap().is_empty());
@@ -6029,18 +6827,14 @@ mod tests {
         });
         let network = super::p2p_config(&config).unwrap();
         wait(async move {
-            let mut left = rsc_p2p::RscNetwork::start(
-                network.clone(),
-                rsc_p2p::Keypair::generate_ed25519(),
-            )
-            .await
-            .unwrap();
-            let mut right = rsc_p2p::RscNetwork::start(
-                network,
-                rsc_p2p::Keypair::generate_ed25519(),
-            )
-            .await
-            .unwrap();
+            let mut left =
+                rsc_p2p::RscNetwork::start(network.clone(), rsc_p2p::Keypair::generate_ed25519())
+                    .await
+                    .unwrap();
+            let mut right =
+                rsc_p2p::RscNetwork::start(network, rsc_p2p::Keypair::generate_ed25519())
+                    .await
+                    .unwrap();
             let addr = wait_listen(&mut left).await;
             let _ = wait_listen(&mut right).await;
             let dial = format!("{addr}/p2p/{}", left.local_peer_id());
@@ -6144,5 +6938,272 @@ mod tests {
                 return event;
             }
         }
+    }
+
+    fn empty_on(parent: &Block) -> Block {
+        let mut block = Block {
+            header: BlockHeader {
+                version: parent.header.version,
+                chain_id: parent.header.chain_id,
+                height: parent.header.height.checked_next().unwrap(),
+                previous_block_hash: parent.block_hash().unwrap(),
+                timestamp: parent.header.timestamp,
+                transactions_root: Hash::ZERO,
+                state_root: parent.header.state_root,
+                proposer: AccountId::ZERO,
+            },
+            transactions: Vec::new(),
+        };
+        block.header.transactions_root = block.compute_transaction_root();
+        block
+    }
+
+    fn deliver(
+        mesh: &mut super::mesh::Mesh,
+        pool: &rsc_mempool::Mempool,
+        handle: &rsc_p2p::NetworkHandle,
+        chain: &std::sync::Mutex<super::ChainBody>,
+        topic: rsc_p2p::GossipTopic,
+        data: Vec<u8>,
+    ) {
+        mesh.handle(
+            pool,
+            handle,
+            chain,
+            true,
+            super::NetworkEvent::GossipMessageReceived {
+                peer: rsc_p2p::PeerId::random(),
+                topic,
+                data,
+                message_id: vec![1, 2, 3, 4],
+            },
+        );
+    }
+
+    #[test]
+    fn a_gossip_block_finalizes_only_after_commit_and_a_transfer_runs_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let secret = rsc_crypto::PrivateKey::from_bytes(&[0x22; 32]).unwrap();
+        let owner_public_key = secret.public_key();
+        let owner_key_id = owner_public_key.key_id();
+        let validator_id = rsc_core::AccountId::from(rsc_state::derive_account_id(&owner_key_id));
+        let validator = rsc_genesis::GenesisValidator {
+            account_id: validator_id,
+            owner_key_id,
+            owner_public_key,
+            voting_power: 1,
+            eligible: true,
+        };
+        let genesis = rsc_genesis::Genesis::new(
+            rsc_genesis::GENESIS_VERSION_V1,
+            rsc_core::ChainId(3),
+            1_700_000_000,
+            fixture_parameters(),
+            vec![rsc_genesis::GenesisAccount {
+                account_id: derived_account(),
+                owner_key_id: rsc_crypto::PrivateKey::from_bytes(&[0x11; 32])
+                    .unwrap()
+                    .public_key()
+                    .key_id(),
+                native_balance: 500,
+                allocation: rsc_genesis::GenesisAllocationCategory::Community,
+            }],
+            vec![validator],
+        );
+        let file = dir.path().join("genesis.json");
+        std::fs::write(&file, serde_json::to_vec(&genesis).unwrap()).unwrap();
+        let mut config = config_at(path, "devnet", 3);
+        config.genesis = Some(file.to_str().unwrap().to_string());
+        let db = Arc::new(open_database(&config).unwrap());
+        let (state, store) = share_database(Arc::clone(&db)).unwrap();
+        super::ensure_tip(&state, &store, &config).unwrap();
+        let engine = super::open_observer(&store, &config).unwrap().unwrap();
+        let (pool, _execution) = super::open_pool(&store).unwrap();
+        let set = genesis.validator_set().unwrap();
+        let consensus_config = genesis.parameters.clone().consensus_config().unwrap();
+        let seed = genesis.parameters.consensus_randomness_seed;
+        let mut voter =
+            rsc_consensus::ConsensusEngine::new(consensus_config, set, seed, validator_id, 1)
+                .unwrap();
+        let proposer = voter.proposer().unwrap();
+        let parent = tip_block(&store);
+        let transfer = signed_to(AccountId([0x44; 32]), 0, 7);
+        let raw = transfer.canonical_bytes();
+        let root = state.state_root().unwrap();
+        let version = state.version().unwrap();
+        let mut transition = rsc_state::StateTransition::new(root, version);
+        super::push_transfer_operation(
+            &mut transition,
+            transfer.sender,
+            AccountId([0x44; 32]),
+            7,
+            0,
+            0,
+        )
+        .unwrap();
+        let mut scratch = rsc_storage::StorageBatch::new();
+        let commitment = state
+            .stage_transition(&mut scratch, &transition, version + 1)
+            .unwrap();
+        drop(scratch);
+        let mut block = Block {
+            header: BlockHeader {
+                version: parent.header.version,
+                chain_id: parent.header.chain_id,
+                height: parent.header.height.checked_next().unwrap(),
+                previous_block_hash: parent.block_hash().unwrap(),
+                timestamp: parent.header.timestamp,
+                transactions_root: Hash::ZERO,
+                state_root: Hash(*commitment.new_root().as_bytes()),
+                proposer,
+            },
+            transactions: vec![RawTransaction(raw.clone())],
+        };
+        block.header.transactions_root = block.compute_transaction_root();
+        voter.receive_proposal(&block, None).unwrap();
+        let votes: Vec<Vec<u8>> = [
+            rsc_consensus::VotePhase::Prepare,
+            rsc_consensus::VotePhase::PreCommit,
+            rsc_consensus::VotePhase::Commit,
+        ]
+        .into_iter()
+        .map(|phase| {
+            let vote = voter.create_vote(phase, &secret).unwrap();
+            rsc_p2p::encode_vote_frame(&vote)
+        })
+        .collect();
+        let block_bytes = rsc_chain::encode_block(&block).unwrap();
+        let chain = std::sync::Mutex::new(super::ChainBody {
+            state,
+            store,
+            consensus: Some(engine),
+        });
+        let mut mesh = super::mesh::Mesh::open(path, Vec::new(), Vec::new(), Some(genesis));
+        assert_eq!(tip_height(&chain.lock().unwrap().store), 0);
+        wait(async move {
+            let mut network = super::start_p2p(super::p2p_config(&config).unwrap())
+                .await
+                .unwrap();
+            let handle = network.handle().clone();
+            deliver(
+                &mut mesh,
+                &pool,
+                &handle,
+                &chain,
+                rsc_p2p::GossipTopic::Transactions,
+                raw.clone(),
+            );
+            assert!(!pool.is_empty());
+            assert_eq!(
+                chain
+                    .lock()
+                    .unwrap()
+                    .state
+                    .get_account(&derived_account().into())
+                    .unwrap()
+                    .unwrap()
+                    .native_balance(),
+                500
+            );
+            deliver(
+                &mut mesh,
+                &pool,
+                &handle,
+                &chain,
+                rsc_p2p::GossipTopic::Blocks,
+                block_bytes.clone(),
+            );
+            assert_eq!(tip_height(&chain.lock().unwrap().store), 0);
+            for vote in votes {
+                deliver(
+                    &mut mesh,
+                    &pool,
+                    &handle,
+                    &chain,
+                    rsc_p2p::GossipTopic::Consensus,
+                    vote,
+                );
+            }
+            assert_eq!(tip_height(&chain.lock().unwrap().store), 1);
+            let sender = chain
+                .lock()
+                .unwrap()
+                .state
+                .get_account(&derived_account().into())
+                .unwrap()
+                .unwrap();
+            assert_eq!(sender.native_balance(), 493);
+            assert_eq!(sender.nonce(), 1);
+            assert!(pool.is_empty());
+            deliver(
+                &mut mesh,
+                &pool,
+                &handle,
+                &chain,
+                rsc_p2p::GossipTopic::Transactions,
+                raw,
+            );
+            deliver(
+                &mut mesh,
+                &pool,
+                &handle,
+                &chain,
+                rsc_p2p::GossipTopic::Blocks,
+                block_bytes,
+            );
+            assert_eq!(tip_height(&chain.lock().unwrap().store), 1);
+            assert_eq!(
+                chain
+                    .lock()
+                    .unwrap()
+                    .state
+                    .get_account(&derived_account().into())
+                    .unwrap()
+                    .unwrap()
+                    .native_balance(),
+                493
+            );
+            let payloads = {
+                let store = &chain.lock().unwrap().store;
+                let parent = tip_block(store);
+                let second = empty_on(&parent);
+                let third = empty_on(&second);
+                vec![
+                    rsc_chain::encode_block(&second).unwrap(),
+                    rsc_chain::encode_block(&third).unwrap(),
+                ]
+            };
+            mesh.handle(
+                &pool,
+                &handle,
+                &chain,
+                true,
+                super::NetworkEvent::ResponseReceived {
+                    peer: rsc_p2p::PeerId::random(),
+                    request_id: rsc_p2p::RscRequestId(1),
+                    response: rsc_p2p::RscResponse::Blocks { payloads },
+                },
+            );
+            assert_eq!(tip_height(&chain.lock().unwrap().store), 3);
+            assert_eq!(
+                chain
+                    .lock()
+                    .unwrap()
+                    .state
+                    .get_account(&derived_account().into())
+                    .unwrap()
+                    .unwrap()
+                    .native_balance(),
+                493
+            );
+            let body = chain.lock().unwrap();
+            let committee = body.consensus.as_ref().unwrap().state().committee.clone();
+            let finality = super::load_finality(&body.store, &committee)
+                .unwrap()
+                .unwrap();
+            assert_eq!(finality.finalized_height, 1);
+            super::stop_p2p(&mut network).await.unwrap();
+        });
     }
 }

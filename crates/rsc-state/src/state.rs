@@ -743,7 +743,6 @@ fn apply_operation(
             if paid > incoming {
                 return Err(StateError::InsufficientBalance);
             }
-            let mut root = StateRoot::empty().to_bytes();
             if *fee_debit > 0 {
                 let pool =
                     read_account(db, accounts, fee_pool)?.ok_or(StateError::AccountNotFound)?;
@@ -753,7 +752,7 @@ fn apply_operation(
                     .ok_or(StateError::InsufficientBalance)?;
                 let pool = pool.with_balance_and_nonce(pool_balance, pool.nonce());
                 pool.validate()?;
-                root = write_account_leaf(db, nodes, &pool)?;
+                let _ = write_account_leaf(db, nodes, &pool)?;
                 accounts.insert(*fee_pool, pool);
             }
             let vault_account =
@@ -770,7 +769,7 @@ fn apply_operation(
             let vault_account =
                 vault_account.with_balance_and_nonce(vault_balance, vault_account.nonce());
             vault_account.validate()?;
-            root = write_account_leaf(db, nodes, &vault_account)?;
+            let mut root = write_account_leaf(db, nodes, &vault_account)?;
             accounts.insert(*vault, vault_account);
             for (account, amount) in payouts {
                 if account == vault || account == fee_pool {

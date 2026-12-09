@@ -1,13 +1,16 @@
 //! Capa de transporte P2P de RSC Chain v1.
 //!
-//! `rsc-p2p` mueve bytes entre nodos. No interpreta consenso, no valida
-//! bloques, no ejecuta WASM y no escribe storage.
+//! `rsc-p2p` mueve bytes entre nodos. Puede decodificar un voto o recorrer
+//! un lote de bloques, pero no ejecuta el motor, no escribe storage y no
+//! declara un bloque final por haberlo recibido.
 //!
 //! `PeerId` es identidad de **red**. No es account, validator ni voting power.
 
 #![forbid(unsafe_code)]
 
 pub mod discovery;
+pub mod flow;
+pub mod frames;
 pub mod ingress;
 pub mod network;
 pub mod peer;
@@ -15,6 +18,14 @@ pub mod presence;
 pub mod sync;
 
 pub use discovery::{BootstrapPeer, DiscoveryConfig, DiscoveryEvent, DiscoveryManager};
+pub use flow::{
+    apply_linked_range, reach_label, BootstrapRoster, PeerBook, PeerRecord, RangeFault,
+    RangeProgress,
+};
+pub use frames::{
+    decode_consensus_frame, decode_qc_frame, decode_vote_frame, encode_qc_frame, encode_vote_frame,
+    ConsensusFrame,
+};
 pub use ingress::{classify_ingress, Ingress};
 pub use network::{
     GossipAcceptance, GossipTopic, NetworkCommand, NetworkConfig, NetworkEvent, NetworkHandle,

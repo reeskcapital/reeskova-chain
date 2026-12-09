@@ -50,6 +50,9 @@ struct Recovered {
     proof: FinalityProof,
     store: RocksDbChainStore,
     rpc: rsc_rpc::RpcFinality,
+    data_dir: String,
+    network_id: String,
+    chain_id: u32,
 }
 
 fn main() -> ExitCode {
@@ -128,6 +131,9 @@ fn bootstrap(args: impl IntoIterator<Item = String>) -> Result<Recovered, String
         proof,
         store,
         rpc,
+        data_dir: config.data_dir,
+        network_id: config.network_id,
+        chain_id: config.chain_id,
     })
 }
 
@@ -537,12 +543,110 @@ fn validator_context(ready: Recovered) -> RpcContext {
 }
 
 fn serve(ready: Recovered) -> Result<(), String> {
-    let server = RpcServer::new(validator_context(ready), RpcConfig::default());
+    let data_dir = ready.data_dir.clone();
+    let network_id = ready.network_id.clone();
+    let chain_id = ready.chain_id;
+    let rpc_config = RpcConfig::default();
+    let bind = rpc_config.bind_address;
+    let server = RpcServer::new(validator_context(ready), rpc_config);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|err| err.to_string())?
-        .block_on(async move { server.run().await.map_err(|err| err.to_string()) })
+        .block_on(async move {
+            let mut rpc =
+                tokio::spawn(async move { server.run().await.map_err(|err| err.to_string()) });
+            let listening = wait_validator_rpc(&mut rpc, bind).await;
+            let announcer = if listening.is_ok() {
+                start_validator_announcer(
+                    &data_dir,
+                    &network_id,
+                    chain_id,
+                    &format!("http://{bind}/health"),
+                )
+            } else {
+                None
+            };
+            let result = if listening.is_ok() {
+                match rpc.await {
+                    Ok(result) => result,
+                    Err(err) => Err(err.to_string()),
+                }
+            } else {
+                listening
+            };
+            drop(announcer);
+            result
+        })
+}
+
+async fn wait_validator_rpc(
+    rpc: &mut tokio::task::JoinHandle<Result<(), String>>,
+    bind: std::net::SocketAddr,
+) -> Result<(), String> {
+    for _ in 0..150 {
+        if tokio::net::TcpStream::connect(bind).await.is_ok() {
+            return Ok(());
+        }
+        if rpc.is_finished() {
+            return match rpc.await {
+                Ok(Ok(())) => Err("rpc cerrado antes de escuchar".into()),
+                Ok(Err(err)) => Err(err),
+                Err(err) => Err(err.to_string()),
+            };
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    Err("rpc no escuchó".into())
+}
+
+fn start_validator_announcer(
+    data_dir: &str,
+    network_id: &str,
+    chain_id: u32,
+    probe: &str,
+) -> Option<rsc_registry::AnnouncerHandle> {
+    if std::env::var("RSC_REGISTRY_DISABLE").ok().as_deref() == Some("1") {
+        return None;
+    }
+    let registry_url = std::env::var("RSC_REGISTRY_URL")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:8550".into());
+    let key_path = std::path::Path::new(data_dir).join("p2p.key");
+    let (identity_protobuf, peer_id) = match rsc_registry::announce::open_identity(&key_path) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("anuncio: {err}");
+            return None;
+        }
+    };
+    let config = rsc_registry::AnnouncerConfig {
+        identity_protobuf,
+        peer_id,
+        network_id: network_id.to_string(),
+        chain_id,
+        node_type: rsc_registry::NodeType::Validator,
+        registry_url,
+        rpc_public_url: None,
+        service_url: None,
+        probe_health_url: Some(probe.to_string()),
+        software_version: "0.1.0".into(),
+        sequence_path: std::path::Path::new(data_dir).join("announce.seq"),
+        heartbeat_secs: 15,
+        ttl_secs: 45,
+        host_allowlist: rsc_registry::validate::host_allowlist_from_env(),
+        genesis_hash: std::env::var("RSC_GENESIS_HASH").unwrap_or_default(),
+        block_height: 0,
+        finalized_height: 0,
+    };
+    match rsc_registry::spawn_announcer(config) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            eprintln!("anuncio: {err}");
+            None
+        }
+    }
 }
 
 fn rpc_rejected<'a, T: Send + 'a>() -> ServiceFut<'a, T> {

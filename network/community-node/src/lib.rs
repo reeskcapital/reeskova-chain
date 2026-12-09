@@ -160,7 +160,10 @@ impl CommunityNodes {
     }
 
     /// Abre un registro que ya se había empezado.
-    pub fn load(api: impl Into<String>, stored: StoredCommunity) -> Result<Self, CommunityNodeError> {
+    pub fn load(
+        api: impl Into<String>,
+        stored: StoredCommunity,
+    ) -> Result<Self, CommunityNodeError> {
         let mut nodes = Self::link(api)?;
         let mut seen = Vec::new();
         for user in stored.users {
@@ -174,12 +177,7 @@ impl CommunityNodes {
         Ok(nodes)
     }
 
-    fn step(
-        &self,
-        changed: bool,
-        opened: Option<u32>,
-        closed: Option<u32>,
-    ) -> CommunityStep {
+    fn step(&self, changed: bool, opened: Option<u32>, closed: Option<u32>) -> CommunityStep {
         CommunityStep {
             changed,
             opened,
@@ -206,7 +204,10 @@ mod tests {
 
     #[test]
     fn community_seat_equals_four_mobile_quarters() {
-        assert_eq!(COMMUNITY_NODE_WEIGHT, rsc_node_tiers::SEALED_MOBILE_NODE_WEIGHT);
+        assert_eq!(
+            COMMUNITY_NODE_WEIGHT,
+            rsc_node_tiers::SEALED_MOBILE_NODE_WEIGHT
+        );
         assert_eq!(CommunityNodes::node_weight(), 4);
         let mut nodes = CommunityNodes::link(API).unwrap();
         nodes.join("rsc-pc-1").unwrap();

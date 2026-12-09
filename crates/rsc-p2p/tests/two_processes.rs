@@ -3611,6 +3611,208 @@ fn relay_loss_does_not_become_direct() {
     std::fs::remove_dir_all(&dir_a).unwrap();
 }
 
+fn spawn_fixed(
+    dir: &std::path::Path,
+    listen: &str,
+    key: &std::path::Path,
+    bootstrap: Option<&str>,
+) -> Peer {
+    let mut owned = vec![
+        "--listen".to_string(),
+        listen.to_string(),
+        "--persist-peer".to_string(),
+        key.to_str().unwrap().to_string(),
+    ];
+    if let Some(addr) = bootstrap {
+        owned.push("--bootstrap".into());
+        owned.push(addr.to_string());
+    }
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    spawn_relay(dir, "devnet", "3", &refs)
+}
+
+#[test]
+fn seven_nodes_handshake_when_the_primary_seed_is_down() {
+    let dirs: Vec<PathBuf> = ["a", "b", "c", "d", "e", "f", "g"]
+        .into_iter()
+        .map(|name| data_dir(&format!("seven-{name}")))
+        .collect();
+    let port_a = free_port();
+    let port_b = free_port();
+    let listen_a = format!("/ip4/127.0.0.1/tcp/{port_a}");
+    let listen_b = format!("/ip4/127.0.0.1/tcp/{port_b}");
+    let mut seed_a = spawn_fixed(&dirs[0], &listen_a, &dirs[0].join("p2p.key"), None);
+    let id_a = peer_of(&wait_prefix(&mut seed_a, "peer "));
+    let addr_a = wait_prefix(&mut seed_a, "listen ")
+        .trim_start_matches("listen ")
+        .to_string();
+    assert!(addr_a.contains(&id_a.to_string()), "{addr_a}");
+    assert!(addr_a.contains(&port_a.to_string()), "{addr_a}");
+
+    let mut seed_b = spawn_fixed(
+        &dirs[1],
+        &listen_b,
+        &dirs[1].join("p2p.key"),
+        Some(&addr_a),
+    );
+    let id_b = peer_of(&wait_prefix(&mut seed_b, "peer "));
+    assert_ne!(id_a, id_b);
+    let addr_b = wait_prefix(&mut seed_b, "listen ")
+        .trim_start_matches("listen ")
+        .to_string();
+    wait_prefix(&mut seed_a, &format!("handshake {id_b}"));
+    wait_prefix(&mut seed_b, &format!("handshake {id_a}"));
+
+    let dead = format!("/ip4/127.0.0.1/tcp/1/p2p/{}", PeerId::random());
+    let via_alternate = format!("{dead},{addr_b}");
+    let mut followers = Vec::new();
+    for dir in &dirs[2..6] {
+        let port = free_port();
+        followers.push(spawn_fixed(
+            dir,
+            &format!("/ip4/127.0.0.1/tcp/{port}"),
+            &dir.join("p2p.key"),
+            Some(&via_alternate),
+        ));
+    }
+    for node in &mut followers {
+        let id = peer_of(&wait_prefix(node, "peer "));
+        assert_ne!(id, id_a);
+        assert_ne!(id, id_b);
+        wait_secs(node, &format!("handshake {id_b}"), 20);
+        wait_secs(&mut seed_b, &format!("handshake {id}"), 20);
+    }
+
+    let before = count_prefix(&seed_b, &format!("handshake {id_a}"));
+    term_files(&mut seed_a);
+    let port_g = free_port();
+    let mut late = spawn_fixed(
+        &dirs[6],
+        &format!("/ip4/127.0.0.1/tcp/{port_g}"),
+        &dirs[6].join("p2p.key"),
+        Some(&via_alternate),
+    );
+    let id_g = peer_of(&wait_prefix(&mut late, "peer "));
+    wait_secs(&mut late, &format!("handshake {id_b}"), 20);
+    wait_secs(&mut seed_b, &format!("handshake {id_g}"), 20);
+
+    let mut seed_a = spawn_fixed(&dirs[0], &listen_a, &dirs[0].join("p2p.key"), None);
+    let restarted = peer_of(&wait_prefix(&mut seed_a, "peer "));
+    assert_eq!(restarted, id_a, "la semilla regeneró el PeerId");
+    let started = Instant::now();
+    loop {
+        if count_prefix(&seed_b, &format!("handshake {id_a}")) > before {
+            break;
+        }
+        if let Some(status) = seed_a.child.as_mut().unwrap().try_wait().unwrap() {
+            panic!(
+                "la semilla salió {status}: {:?} {:?}",
+                lines_of(&seed_a),
+                stderr_of(&seed_a)
+            );
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            panic!(
+                "el repuesto no rehizo el handshake: {:?}",
+                lines_of(&seed_b)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    wait_secs(&mut seed_a, &format!("handshake {id_b}"), 20);
+    term_files(&mut late);
+    for node in &mut followers {
+        term_files(node);
+    }
+    term_files(&mut seed_b);
+    term_files(&mut seed_a);
+    for dir in &dirs {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn a_batch_of_two_blocks_syncs_without_a_request_between_them() {
+    let rpc: Vec<String> = (0..4).map(|_| format!("127.0.0.1:{}", free_port())).collect();
+    let mut v0 = spawn_produce(data_dir("batch-0"), None, &rpc[0], "sync-0");
+    let bootstrap = listen_of(&mut v0);
+    wait_prefix(&mut v0, "rpc ");
+    let mut v1 = spawn_produce(data_dir("batch-1"), Some(&bootstrap), &rpc[1], "sync-1");
+    let mut v2 = spawn_produce(data_dir("batch-2"), Some(&bootstrap), &rpc[2], "sync-2");
+    for node in [&mut v0, &mut v1, &mut v2] {
+        wait_prefix(node, "peer ");
+        wait_prefix(node, "tip ");
+    }
+    mesh_nodes(&mut [&mut v0, &mut v1, &mut v2]);
+    let genesis = lines_of(&v0)
+        .into_iter()
+        .find(|line| line.starts_with("tip ") && line.ends_with(" 0"))
+        .unwrap();
+    let genesis_hash = genesis.split_whitespace().nth(1).unwrap().to_string();
+    send_tx(&rpc[0], &signed_transfer(0, 1));
+    let published = block_at(&[&v0, &v1, &v2], "1");
+    let hash1 = published.split_whitespace().nth(1).unwrap().to_string();
+    for node in [&mut v0, &mut v1, &mut v2] {
+        wait_secs(node, &format!("committed {hash1} 1 {genesis_hash} "), 40);
+    }
+    send_tx(&rpc[0], &signed_from(0x22, 0x33, 0, 1));
+    let published2 = block_at(&[&v0, &v1, &v2], "2");
+    let hash2 = published2.split_whitespace().nth(1).unwrap().to_string();
+    for node in [&mut v0, &mut v1, &mut v2] {
+        wait_secs(node, &format!("committed {hash2} 2 {hash1} "), 40);
+    }
+    let mut behind = spawn_produce(data_dir("batch-3"), Some(&bootstrap), &rpc[3], "batch");
+    wait_prefix(&mut behind, "peer ");
+    let early = lines_of(&behind)
+        .into_iter()
+        .find(|line| line.starts_with("tip "))
+        .unwrap();
+    assert!(early.ends_with(" 0"), "{early}");
+    mesh_nodes(&mut [&mut v0, &mut v1, &mut v2, &mut behind]);
+    wait_secs(&mut behind, "sync-request 1", 40);
+    wait_secs(&mut behind, &format!("synced 1 {hash1} {genesis_hash}"), 40);
+    wait_secs(&mut behind, &format!("synced 2 {hash2} {hash1}"), 40);
+    wait_secs(&mut behind, "sync-batch 2", 40);
+    wait_secs(&mut behind, "sync-request 3", 40);
+    wait_secs(&mut behind, "sync-empty 3", 40);
+    wait_secs(&mut behind, "sync-complete", 40);
+    let lines = lines_of(&behind);
+    let request = lines
+        .iter()
+        .position(|line| line == "sync-request 1")
+        .unwrap();
+    let first = lines
+        .iter()
+        .position(|line| line.starts_with("synced 1 "))
+        .unwrap();
+    let second = lines
+        .iter()
+        .position(|line| line.starts_with("synced 2 "))
+        .unwrap();
+    let batch = lines.iter().position(|line| line == "sync-batch 2").unwrap();
+    assert!(request < first && first < second && second < batch, "{lines:?}");
+    assert!(
+        !lines[request..second]
+            .iter()
+            .any(|line| line.starts_with("sync-request 2")),
+        "{lines:?}"
+    );
+    assert_eq!(count_prefix(&behind, "committed "), 2, "{lines:?}");
+    assert_eq!(count_prefix(&behind, "finalized "), 0, "{lines:?}");
+    let tip = lines
+        .into_iter()
+        .rev()
+        .find(|line| line.starts_with("tip "))
+        .unwrap();
+    assert_eq!(tip, format!("tip {hash2} 2"));
+    let status = post_rpc(&rpc[3], "rsc_getStatus", "");
+    assert!(status.contains("\"latest_height\":2"), "{status}");
+    stop_chain(&mut behind);
+    stop_chain(&mut v2);
+    stop_chain(&mut v1);
+    stop_chain(&mut v0);
+}
+
 fn term_files(peer: &mut Peer) {
     let mut child = peer.child.take().unwrap();
     eprintln!("fase term-inicio pid={}", child.id());

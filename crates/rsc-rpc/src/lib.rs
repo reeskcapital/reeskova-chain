@@ -35,6 +35,9 @@
 //! | `rsc_getLpPosition` | lectura | `pool_id`, `account` | [`RpcLpPosition`] |
 //! | `rsc_getValidators` | lectura | ninguno | lista de [`RpcValidator`] |
 //! | `rsc_getFinality` | lectura | ninguno | [`RpcFinality`] |
+//! | `rsc_getNodeLink` | lectura | ninguno | [`RpcNodeLink`] |
+//! | `rsc_createNodeLink` | escritura local | ninguno | [`RpcNodeLink`] con frase |
+//! | `rsc_linkNodeWallet` | escritura local | `seed_phrase`, o `address` + `public_key` + `signature` | [`RpcNodeLink`] |
 //! | `rsc_adminRegisterAsset` | admin (feature) | `asset_id`, `decimals`, `symbol` | `null` |
 //! | `rsc_adminCreditAsset` | admin (feature) | `account`, `asset_id`, `amount` | `null` |
 //!
@@ -516,6 +519,21 @@ pub struct RpcWallet {
     pub seed_phrase: String,
 }
 
+/// Nodo ligado a la wallet que cobra. Sin frase ni clave.
+///
+/// `seed_phrase` solo viaja en `rsc_createNodeLink`, una vez. Consultar o
+/// conectar no la repite.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcNodeLink {
+    pub linked: bool,
+    pub address: String,
+    pub account_id: String,
+    pub public_key: String,
+    pub signature: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub seed_phrase: String,
+}
+
 /// Nombre público ligado a una wallet. No incluye frase ni clave.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcNameRecord {
@@ -565,6 +583,31 @@ pub trait NodeService: Send + Sync {
 
     /// Datos públicos del nombre. Sin frase ni clave.
     fn lookup_name(&self, _name: &str) -> ServiceFut<'_, RpcNameRecord> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
+
+    /// Estado del enlace. Vacío si el nodo todavía no tiene wallet.
+    fn node_link(&self) -> ServiceFut<'_, RpcNodeLink> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
+
+    /// Crea la wallet y liga el nodo. La frase sale una sola vez.
+    fn create_node_link(&self) -> ServiceFut<'_, RpcNodeLink> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
+
+    /// Liga una wallet ya existente a partir de su frase. No devuelve la frase.
+    fn link_node_phrase(&self, _phrase: &str) -> ServiceFut<'_, RpcNodeLink> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
+
+    /// Liga una wallet que firmó el enlace fuera de este proceso.
+    fn link_node_proof(
+        &self,
+        _address: &str,
+        _public_key: &str,
+        _signature: &str,
+    ) -> ServiceFut<'_, RpcNodeLink> {
         Box::pin(async { Err(ServiceError::Unavailable) })
     }
 }

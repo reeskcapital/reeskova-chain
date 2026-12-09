@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod operator;
 mod phrase;
 
 use rsc_crypto::{HashBuilder, KeyId, PrivateKey};
@@ -129,14 +130,14 @@ impl Wallet {
     }
 }
 
-fn account_id_of(key_id: &KeyId) -> [u8; 32] {
+pub(crate) fn account_id_of(key_id: &KeyId) -> [u8; 32] {
     let mut builder = HashBuilder::new();
     builder.update(ACCOUNT_ID_DOMAIN);
     builder.update(key_id.as_bytes());
     builder.finalize().to_bytes()
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -154,10 +155,7 @@ mod tests {
     fn every_address_starts_with_rsc_and_is_the_account() {
         let wallet = Wallet::generate().unwrap();
         assert!(wallet.address().starts_with("rsc"));
-        assert_eq!(
-            wallet.address(),
-            format!("rsc{}", wallet.account_id_hex())
-        );
+        assert_eq!(wallet.address(), format!("rsc{}", wallet.account_id_hex()));
         assert_ne!(wallet.address(), "rsc000000000");
         let other = Wallet::generate().unwrap();
         assert_ne!(wallet.address(), other.address());

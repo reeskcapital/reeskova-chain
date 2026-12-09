@@ -5,11 +5,11 @@
 
 use crate::sign::{dash, verify_fields, SignedFields};
 use crate::store::{NodeFilter, RecordWrite, RegistryStore, UpsertError};
-use crate::types::{NodeStatus, NodeType};
+use crate::types::{parse_capability_token, NodeStatus, NodeType};
 use crate::util::{const_time_eq, unix_now};
 use crate::validate::{
-    parse_peer_id, screen_endpoints, valid_network_id, valid_version, validate_p2p_multiaddr,
-    ValidateError,
+    parse_peer_id, screen_endpoints, signed_capabilities, signed_genesis, valid_network_id,
+    valid_version, validate_p2p_multiaddr, ValidateError,
 };
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::request::Parts;
@@ -214,6 +214,14 @@ struct AnnounceRequest {
     sequence: u64,
     ttl_secs: u64,
     signature_hex: String,
+    #[serde(default)]
+    genesis_hash: String,
+    #[serde(default)]
+    block_height: u64,
+    #[serde(default)]
+    finalized_height: u64,
+    #[serde(default)]
+    capabilities: Vec<String>,
 }
 
 async fn announce(
@@ -315,11 +323,22 @@ fn accept_announce(
     }
     let peer = parse_peer_id(&body.peer_id)
         .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid identity"))?;
+    let genesis = signed_genesis(if body.genesis_hash.is_empty() {
+        "-"
+    } else {
+        &body.genesis_hash
+    })
+    .map_err(map_validate)?;
+    let capabilities = signed_capabilities(kind, &body.capabilities).map_err(map_validate)?;
     let fields = SignedFields {
         peer_id: &body.peer_id,
         network_id: &body.network_id,
         chain_id: body.chain_id,
         node_type: kind.as_str(),
+        genesis_hash: &genesis,
+        block_height: body.block_height,
+        finalized_height: body.finalized_height,
+        capabilities: &capabilities,
         p2p_multiaddr: &dash(&body.p2p_multiaddr),
         rpc_public_url: &dash(&body.rpc_public_url),
         service_url: &dash(&body.service_url),
@@ -365,6 +384,14 @@ fn accept_announce(
         ttl_secs: body.ttl_secs,
         primary_rpc: screened.primary_rpc,
         produces_blocks: screened.produces_blocks,
+        genesis_hash: if genesis == "-" {
+            String::new()
+        } else {
+            genesis
+        },
+        block_height: body.block_height,
+        finalized_height: body.finalized_height,
+        capabilities: parse_capability_token(&capabilities).join(","),
     })
 }
 
@@ -510,6 +537,10 @@ mod tests {
             network_id: "rsc-public",
             chain_id: 3,
             node_type: "full",
+            genesis_hash: "-",
+            block_height: 8,
+            finalized_height: 7,
+            capabilities: "archive,read,submit",
             p2p_multiaddr: "-",
             rpc_public_url: rpc,
             service_url: "-",
@@ -536,6 +567,10 @@ mod tests {
             "sequence": sequence,
             "ttl_secs": ttl,
             "signature_hex": sign_fields(key, &fields).unwrap(),
+            "genesis_hash": "-",
+            "block_height": 8,
+            "finalized_height": 7,
+            "capabilities": ["archive", "read", "submit"],
         })
     }
 
@@ -614,6 +649,10 @@ mod tests {
             network_id: "rsc-public",
             chain_id: 3,
             node_type: "mobile",
+            genesis_hash: "-",
+            block_height: 2,
+            finalized_height: 1,
+            capabilities: "read",
             p2p_multiaddr: "-",
             rpc_public_url: rpc,
             service_url: "-",
@@ -638,8 +677,49 @@ mod tests {
             "ttl_secs": 45,
             "signature_hex": sign_fields(&mobile_key, &fields).unwrap(),
             "rpc_public_url": rpc,
+            "genesis_hash": "-",
+            "block_height": 2,
+            "finalized_height": 1,
+            "capabilities": ["read"],
         });
         let (status, payload) = send(&app, post_json("/v1/announce", &mobile)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(payload["status"], "ONLINE");
+        let (status, listed) = send(
+            &app,
+            axum::http::Request::builder()
+                .uri(format!("/v1/nodes/{mobile_peer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed["primary_rpc"], false);
+        assert_eq!(listed["capabilities"], json!(["read"]));
+
+        let mut overclaim = fields;
+        overclaim.capabilities = "read,submit";
+        overclaim.sequence = 2;
+        let rejected = json!({
+            "peer_id": mobile_peer,
+            "public_key_hex": public_key_hex(&mobile_key).unwrap(),
+            "network_id": "rsc-public",
+            "chain_id": 3,
+            "node_type": "mobile",
+            "status": "ONLINE",
+            "software_version": "0.1.0",
+            "issued_at": issued,
+            "expires_at": issued + 45,
+            "sequence": 2,
+            "ttl_secs": 45,
+            "signature_hex": sign_fields(&mobile_key, &overclaim).unwrap(),
+            "rpc_public_url": rpc,
+            "genesis_hash": "-",
+            "block_height": 2,
+            "finalized_height": 1,
+            "capabilities": ["read", "submit"],
+        });
+        let (status, payload) = send(&app, post_json("/v1/announce", &rejected)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(payload["error"], "announce policy");
 

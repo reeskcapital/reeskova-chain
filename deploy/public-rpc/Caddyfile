@@ -1,55 +1,100 @@
-﻿# API universal + explorador en el mismo dominio (HTTP, sin certificado).
+﻿# API local de la cadena. Caddy habla HTTP con el gateway en esta máquina.
 #
-#   http://rpc.reeskova-chain.xyz/           → explorer
-#   http://rpc.reeskova-chain.xyz/health
-#   http://rpc.reeskova-chain.xyz/rpc
-#   http://rpc.reeskova-chain.xyz/community/link
-#   http://rpc.reeskova-chain.xyz/mobile/mine
-
+#   https://rpc.reeskova-chain.xyz/health
+#   https://rpc.reeskova-chain.xyz/rpc
+#   https://rpc.reeskova-chain.xyz/network
+#   https://rpc.reeskova-chain.xyz/swap
+#   https://rpc.reeskova-chain.xyz/wallet
+#   https://rpc.reeskova-chain.xyz/mobile
+#   https://rpc.reeskova-chain.xyz/community
 {
 	auto_https off
+	servers {
+		protocols h1
+	}
 }
 
-(rsc_routes) {
+(rsc_api) {
 	encode gzip
 
 	handle /community* {
-		reverse_proxy 127.0.0.1:8547
+		reverse_proxy 127.0.0.1:8544 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 12s
+			}
+		}
 	}
 	handle /mobile* {
-		reverse_proxy 127.0.0.1:8546
+		reverse_proxy 127.0.0.1:8544 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 12s
+			}
+		}
 	}
 	handle /rpc* {
-		reverse_proxy 127.0.0.1:8545
+		reverse_proxy 127.0.0.1:8544 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 12s
+			}
+		}
 	}
 	handle /health {
-		reverse_proxy 127.0.0.1:8545
+		reverse_proxy 127.0.0.1:8544 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 12s
+			}
+		}
 	}
 	handle /network {
-		reverse_proxy 127.0.0.1:8545
+		reverse_proxy 127.0.0.1:8544 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 12s
+			}
+		}
 	}
 	handle /swap* {
-		reverse_proxy 127.0.0.1:8545
+		reverse_proxy 127.0.0.1:8544 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 12s
+			}
+		}
 	}
 	handle /wallet* {
-		reverse_proxy 127.0.0.1:8545
+		reverse_proxy 127.0.0.1:8544 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 12s
+			}
+		}
+	}
+	handle /v1/admin* {
+		respond "not found" 404
+	}
+	handle /admin* {
+		respond "not found" 404
 	}
 	handle {
 		root * d:/rsc_chain/apps/explorer
+		header Cache-Control "no-cache"
 		try_files {path} /index.html
 		file_server
 	}
 }
 
 http://rpc.reeskova-chain.xyz {
-	import rsc_routes
+	import rsc_api
 }
 
 :80 {
-	import rsc_routes
+	import rsc_api
 }
 
 :8880 {
-	import rsc_routes
+	import rsc_api
 }
-

@@ -73,6 +73,7 @@ pub fn build_router(ctx: RpcContext, config: RpcConfig) -> Router {
     let mut router = Router::new()
         .route("/rpc", post(rpc_entry).get(method_not_allowed))
         .route("/health", get(health).post(method_not_allowed))
+        .route("/peer", get(peer_address).post(method_not_allowed))
         .route("/network", get(network_directory).post(method_not_allowed))
         .route("/swap", get(swap_index))
         .route("/swap/pools", get(swap_pools))
@@ -143,6 +144,23 @@ async fn health() -> impl IntoResponse {
         [(header::CONTENT_TYPE, "application/json")],
         "{\"status\":\"ok\"}",
     )
+}
+
+/// Dirección del nodo para quien abre el programa y se une a la red.
+async fn peer_address() -> impl IntoResponse {
+    let path = std::env::var("RSC_PEER_FILE").unwrap_or_default();
+    match std::fs::read_to_string(path) {
+        Ok(text) if text.contains("/p2p/") => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            text,
+        ),
+        _ => (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            String::new(),
+        ),
+    }
 }
 
 /// Discovery HTTP: mismos endpoints que `rsc_getRpcEndpoints`.
@@ -221,7 +239,12 @@ async fn swap_pool(State(state): State<AppState>, Query(q): Query<PoolQuery>) ->
 }
 
 async fn swap_balances(State(state): State<AppState>, Query(q): Query<AccountQuery>) -> Response {
-    swap_call(&state, "rsc_getAssetBalances", json!({ "account": q.account })).await
+    swap_call(
+        &state,
+        "rsc_getAssetBalances",
+        json!({ "account": q.account }),
+    )
+    .await
 }
 
 async fn swap_balance(State(state): State<AppState>, Query(q): Query<BalanceQuery>) -> Response {
@@ -280,7 +303,11 @@ async fn swap_call(state: &AppState, method: &str, params: Value) -> Response {
     )
     .await
     {
-        Ok(result) => (StatusCode::OK, Json(json!({ "ok": true, "result": result }))).into_response(),
+        Ok(result) => (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "result": result })),
+        )
+            .into_response(),
         Err(err) => {
             let status = match err {
                 RpcError::NotFound => StatusCode::NOT_FOUND,

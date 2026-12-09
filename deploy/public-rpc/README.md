@@ -1,38 +1,61 @@
-# API universal — `rpc.reeskova-chain.xyz`
+# API en esta máquina
 
-Un solo dominio para hablar con la cadena y activar nodos. Las apps **no**
-usan `127.0.0.1:8545/8546/8547`; eso queda detrás del proxy.
+No hay nombre público. Otra persona entra clonando
+`https://github.com/rsc-chain/rsc_chain`. En la red local, las mismas rutas
+están en `http://<ip-de-este-nodo>:8880`.
 
-## URLs públicas
+## Rutas
 
-| Uso | Método | URL |
-|-----|--------|-----|
-| Explorer | GET | `http://rpc.reeskova-chain.xyz/` |
-| RPC JSON-RPC | POST | `http://rpc.reeskova-chain.xyz/rpc` |
-| Health | GET | `http://rpc.reeskova-chain.xyz/health` |
-| Discovery | GET | `http://rpc.reeskova-chain.xyz/network` |
-| Community link | POST | `http://rpc.reeskova-chain.xyz/community/link` |
-| Community unlink | POST | `http://rpc.reeskova-chain.xyz/community/unlink` |
-| Mobile mine (1/4…4/4) | POST | `http://rpc.reeskova-chain.xyz/mobile/mine` |
-| Mobile stop | POST | `http://rpc.reeskova-chain.xyz/mobile/stop` |
+| Uso | Método | Ruta |
+|-----|--------|------|
+| Explorer | GET | `/` |
+| RPC JSON-RPC | POST | `/rpc` |
+| Health | GET | `/health` |
+| Discovery | GET | `/network` |
+| Community link | POST | `/community/link` |
+| Community unlink | POST | `/community/unlink` |
+| Mobile mine (1/4…4/4) | POST | `/mobile/mine` |
+| Mobile stop | POST | `/mobile/stop` |
 
-## Community (link cortito — así es la API)
+En esta máquina el prefijo es `http://127.0.0.1:8880`. En la red local, `http://<ip-de-este-nodo>:8880`.
 
-Sin certificado. HTTP simple:
+## Community
+
+El nodo no cobra hasta que tiene wallet. En la máquina del nodo
+(`http://127.0.0.1:8545/rpc`):
 
 ```bash
-# ver estado
-curl http://rpc.reeskova-chain.xyz/community
-
-# ligar
-curl -X POST http://rpc.reeskova-chain.xyz/community/link \
+# crear y ligar (la frase sale una sola vez)
+curl -X POST http://127.0.0.1:8545/rpc \
   -H 'Content-Type: application/json' \
-  -d '{"user":"rsc…"}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"rsc_createNodeLink","params":{}}'
 
-# soltar
-curl -X POST http://rpc.reeskova-chain.xyz/community/unlink \
+# o conectar una frase que ya existe
+curl -X POST http://127.0.0.1:8545/rpc \
   -H 'Content-Type: application/json' \
-  -d '{"user":"rsc…"}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"rsc_linkNodeWallet","params":{"seed_phrase":"…"}}'
+
+# o conectar una firma hecha fuera del proceso
+curl -X POST http://127.0.0.1:8545/rpc \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"rsc_linkNodeWallet","params":{"address":"rsc…","public_key":"…","signature":"…"}}'
+```
+
+`rsc_getNodeLink` dice si ya está ligado. Una segunda wallet distinta se rechaza.
+Esa cuenta cobra el día en que mina un bloque: el `proposer` del bloque es
+esa wallet y el nodo sigue ligado. Ligado sin bloque no cobra. El mismo
+directorio de datos conserva el enlace al reiniciar (`operator.json`, sin la frase).
+
+```bash
+curl http://127.0.0.1:8880/community
+
+curl -X POST http://127.0.0.1:8880/community/link \
+  -H 'Content-Type: application/json' \
+  -d '{"user":"rsc-su-nombre"}'
+
+curl -X POST http://127.0.0.1:8880/community/unlink \
+  -H 'Content-Type: application/json' \
+  -d '{"user":"rsc-su-nombre"}'
 ```
 
 
@@ -46,10 +69,7 @@ Levanta: `rsc-node` + `rsc-mobile-node` + `rsc-community-node` + Caddy.
 
 Prueba local sin TLS: `http://127.0.0.1:8880/...` (mismas rutas).
 
-## DNS + puertos (obligatorio para HTTPS público)
+## Arranque
 
-1. Porkbun: `rpc` **A** → IPv4 pública, `rpc` **AAAA** → IPv6 pública.
-2. Router: reenviar **TCP 80 y 443** → IP LAN de este PC (ej. `192.168.1.10`).
-3. Caddy obtiene el certificado solo si Let's Encrypt puede llegar a 80/443.
-
-Sin el reenvío, el dominio no responde desde internet aunque el stack local esté OK.
+Caddy recibe HTTP en el puerto 8880 y lo pasa al gateway `127.0.0.1:8544`.
+La entrada de otra computadora está en `docs/network-global-connectivity.md`.

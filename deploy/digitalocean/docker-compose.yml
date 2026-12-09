@@ -1,0 +1,41 @@
+services:
+  chain:
+    build:
+      context: ../..
+      dockerfile: deploy/digitalocean/Dockerfile
+    env_file: .env
+    environment:
+      RSC_PUBLIC_HOST: ${RSC_PUBLIC_HOST:-rpc.reeskova-chain.xyz}
+      RSC_PUBLIC_IP: ${RSC_PUBLIC_IP:-}
+    volumes:
+      - chain-data:/data
+    ports:
+      - "9000:9000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8544/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 40s
+
+  caddy:
+    image: caddy:2.8
+    environment:
+      RSC_PUBLIC_HOST: ${RSC_PUBLIC_HOST:-rpc.reeskova-chain.xyz}
+    ports:
+      - "80:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - chain-data:/srv/rsc:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      chain:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  chain-data:
+  caddy-data:
+  caddy-config:

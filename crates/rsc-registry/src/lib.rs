@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod announce;
+pub mod route;
 pub mod sign;
 pub mod types;
 pub mod util;
@@ -22,4 +23,5 @@ pub mod server;
 pub mod store;
 
 pub use announce::{spawn_announcer, spawn_from_env, AnnouncerConfig, AnnouncerHandle};
-pub use types::{NodeStatus, NodeType};
+pub use route::{classify_body, classify_method, rank_nodes, MethodClass, RoutePolicy, RpcRouter};
+pub use types::{NodeRecord, NodeStatus, NodeType, RpcCapability};

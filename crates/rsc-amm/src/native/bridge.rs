@@ -102,6 +102,7 @@ pub fn vault_account(pool_id: &PoolId, asset: &AssetId) -> AccountId {
 }
 
 /// Hash de pool como clave de vault.
+#[allow(dead_code)]
 pub fn pool_vault_key(pool_id: &PoolId) -> Hash {
     pool_id.0
 }

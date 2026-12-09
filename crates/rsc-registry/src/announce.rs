@@ -4,9 +4,11 @@
 //! sirviendo y el siguiente ciclo reintenta.
 
 use crate::sign::{dash, public_key_hex, sign_fields, SignedFields};
-use crate::types::{NodeStatus, NodeType};
+use crate::types::{allowed_capabilities, capability_token, NodeStatus, NodeType};
 use crate::util::{sanitize_log, unix_now};
-use crate::validate::{host_allowlist_from_env, parse_peer_id, screen_endpoints, validate_p2p_multiaddr};
+use crate::validate::{
+    host_allowlist_from_env, parse_peer_id, screen_endpoints, signed_genesis, validate_p2p_multiaddr,
+};
 use libp2p::identity::Keypair;
 use libp2p::PeerId;
 use serde::Serialize;
@@ -34,6 +36,16 @@ pub struct AnnouncerConfig {
     pub heartbeat_secs: u64,
     pub ttl_secs: u64,
     pub host_allowlist: Vec<String>,
+    /// Hex de 32 bytes, o vacío hasta que el nodo conozca el génesis.
+    pub genesis_hash: String,
+    pub block_height: u64,
+    pub finalized_height: u64,
+}
+
+struct ChainView {
+    genesis_hash: String,
+    block_height: u64,
+    finalized_height: u64,
 }
 
 impl std::fmt::Debug for AnnouncerConfig {
@@ -51,6 +63,7 @@ impl std::fmt::Debug for AnnouncerConfig {
 pub struct AnnouncerHandle {
     stop: Arc<AtomicBool>,
     p2p: Arc<Mutex<Option<String>>>,
+    progress: Arc<Mutex<ChainView>>,
     peer_id: String,
     join: Option<JoinHandle<()>>,
 }
@@ -67,6 +80,26 @@ impl AnnouncerHandle {
         };
         if let Ok(mut slot) = self.p2p.lock() {
             *slot = next;
+        }
+    }
+
+    /// Altura que el nodo acaba de leer de su cadena. Un génesis inválido se ignora.
+    pub fn set_progress(&self, genesis_hash: &str, block_height: u64, finalized_height: u64) {
+        let raw = if genesis_hash.is_empty() { "-" } else { genesis_hash };
+        let Ok(genesis) = signed_genesis(raw) else {
+            return;
+        };
+        let stored = if genesis == "-" {
+            String::new()
+        } else {
+            genesis
+        };
+        if let Ok(mut slot) = self.progress.lock() {
+            if !stored.is_empty() {
+                slot.genesis_hash = stored;
+            }
+            slot.block_height = block_height;
+            slot.finalized_height = finalized_height;
         }
     }
 
@@ -103,7 +136,6 @@ pub fn spawn_announcer(mut config: AnnouncerConfig) -> Result<AnnouncerHandle, S
     )
     .is_err()
     {
-        eprintln!("anuncio: url pública no anunciable");
         config.rpc_public_url = None;
         config.service_url = None;
         screen_endpoints(
@@ -120,18 +152,34 @@ pub fn spawn_announcer(mut config: AnnouncerConfig) -> Result<AnnouncerHandle, S
             std::fs::create_dir_all(parent).map_err(|_| "directorio de secuencia".to_string())?;
         }
     }
+    if signed_genesis(if config.genesis_hash.is_empty() {
+        "-"
+    } else {
+        &config.genesis_hash
+    })
+    .is_err()
+    {
+        return Err("génesis".into());
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let p2p = Arc::new(Mutex::new(None));
+    let progress = Arc::new(Mutex::new(ChainView {
+        genesis_hash: config.genesis_hash.clone(),
+        block_height: config.block_height,
+        finalized_height: config.finalized_height,
+    }));
     let stop_thread = Arc::clone(&stop);
     let p2p_thread = Arc::clone(&p2p);
+    let progress_thread = Arc::clone(&progress);
     let peer_id = config.peer_id.clone();
     let join = std::thread::Builder::new()
         .name("rsc-announce".into())
-        .spawn(move || run_loop(config, keypair, stop_thread, p2p_thread))
+        .spawn(move || run_loop(config, keypair, stop_thread, p2p_thread, progress_thread))
         .map_err(|_| "hilo de anuncio".to_string())?;
     Ok(AnnouncerHandle {
         stop,
         p2p,
+        progress,
         peer_id,
         join: Some(join),
     })
@@ -223,6 +271,12 @@ pub fn spawn_from_env(
         heartbeat_secs: 15,
         ttl_secs: 45,
         host_allowlist: host_allowlist_from_env(),
+        genesis_hash: std::env::var("RSC_GENESIS_HASH")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_default(),
+        block_height: 0,
+        finalized_height: 0,
     };
     match spawn_announcer(config) {
         Ok(handle) => Some(handle),
@@ -299,6 +353,10 @@ struct AnnounceBody {
     sequence: u64,
     ttl_secs: u64,
     signature_hex: String,
+    genesis_hash: String,
+    block_height: u64,
+    finalized_height: u64,
+    capabilities: Vec<String>,
 }
 
 fn run_loop(
@@ -306,6 +364,7 @@ fn run_loop(
     keypair: Keypair,
     stop: Arc<AtomicBool>,
     p2p: Arc<Mutex<Option<String>>>,
+    progress: Arc<Mutex<ChainView>>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -333,7 +392,7 @@ fn run_loop(
         let mut ever_online = false;
         loop {
             if stop.load(Ordering::SeqCst) {
-                let _ = publish(&client, &config, &keypair, &p2p, NodeStatus::Offline, ever_online).await;
+                let _ = publish(&client, &config, &keypair, &p2p, &progress, NodeStatus::Offline, ever_online).await;
                 break;
             }
             let probed = probe_ok(&client, config.probe_health_url.as_deref()).await;
@@ -345,7 +404,7 @@ fn run_loop(
             } else {
                 NodeStatus::Starting
             };
-            match publish(&client, &config, &keypair, &p2p, status, ever_online).await {
+            match publish(&client, &config, &keypair, &p2p, &progress, status, ever_online).await {
                 Ok(()) => {
                     if !logged_down {
                         eprintln!("anuncio: {} {}", config.peer_id, status.as_str());
@@ -384,6 +443,7 @@ async fn publish(
     config: &AnnouncerConfig,
     keypair: &Keypair,
     p2p: &Mutex<Option<String>>,
+    progress: &Mutex<ChainView>,
     status: NodeStatus,
     known: bool,
 ) -> Result<(), ()> {
@@ -400,11 +460,36 @@ async fn publish(
     let issued_at = unix_now();
     let ttl = config.ttl_secs.clamp(15, 120);
     let expires_at = issued_at.saturating_add(ttl);
+    let view = progress.lock().ok().map(|slot| ChainView {
+        genesis_hash: slot.genesis_hash.clone(),
+        block_height: slot.block_height,
+        finalized_height: slot.finalized_height,
+    });
+    let Some(view) = view else {
+        return Err(());
+    };
+    let genesis = signed_genesis(if view.genesis_hash.is_empty() {
+        "-"
+    } else {
+        &view.genesis_hash
+    })
+    .map_err(|_| ())?;
+    let capabilities = allowed_capabilities(config.node_type);
+    let capability_line = capability_token(capabilities);
+    let capability_items: Vec<String> = if capability_line == "-" {
+        Vec::new()
+    } else {
+        capability_line.split(',').map(str::to_string).collect()
+    };
     let fields = SignedFields {
         peer_id: &config.peer_id,
         network_id: &config.network_id,
         chain_id: config.chain_id,
         node_type: config.node_type.as_str(),
+        genesis_hash: &genesis,
+        block_height: view.block_height,
+        finalized_height: view.finalized_height,
+        capabilities: &capability_line,
         p2p_multiaddr: &dash(&p2p_addr),
         rpc_public_url: &dash(&screened.rpc_public_url),
         service_url: &dash(&screened.service_url),
@@ -433,6 +518,10 @@ async fn publish(
         sequence,
         ttl_secs: ttl,
         signature_hex,
+        genesis_hash: genesis,
+        block_height: view.block_height,
+        finalized_height: view.finalized_height,
+        capabilities: capability_items,
     };
     let path = if status == NodeStatus::Offline {
         "/v1/offline"
@@ -553,6 +642,9 @@ mod tests {
             heartbeat_secs: 15,
             ttl_secs: 45,
             host_allowlist: Vec::new(),
+            genesis_hash: String::new(),
+            block_height: 0,
+            finalized_height: 0,
         };
         let text = format!("{config:?}");
         assert!(!text.contains("identity_protobuf"));
@@ -586,6 +678,9 @@ mod tests {
             heartbeat_secs: 60,
             ttl_secs: 45,
             host_allowlist: Vec::new(),
+            genesis_hash: String::new(),
+            block_height: 0,
+            finalized_height: 0,
         };
         let handle = spawn_announcer(config).unwrap();
         handle.set_p2p_addr(Some(format!("/ip4/127.0.0.1/tcp/9000/p2p/{peer}")));

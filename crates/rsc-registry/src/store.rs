@@ -1,6 +1,6 @@
 //! SQLite del registro. Un PeerId tiene una sola ficha.
 
-use crate::types::NodeRecord;
+use crate::types::{parse_capability_token, NodeRecord};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
@@ -20,6 +20,11 @@ pub struct RecordWrite {
     pub ttl_secs: u64,
     pub primary_rpc: bool,
     pub produces_blocks: bool,
+    pub genesis_hash: String,
+    pub block_height: u64,
+    pub finalized_height: u64,
+    /// Token `archive,read,submit`, o vacío.
+    pub capabilities: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -91,6 +96,26 @@ impl RegistryStore {
             CREATE INDEX IF NOT EXISTS nodes_network ON nodes(network_id, chain_id);",
         )
         .map_err(|_| StoreError::Storage)?;
+        add_column(
+            &conn,
+            "genesis_hash",
+            "ALTER TABLE nodes ADD COLUMN genesis_hash TEXT NOT NULL DEFAULT ''",
+        )?;
+        add_column(
+            &conn,
+            "block_height",
+            "ALTER TABLE nodes ADD COLUMN block_height INTEGER NOT NULL DEFAULT 0",
+        )?;
+        add_column(
+            &conn,
+            "finalized_height",
+            "ALTER TABLE nodes ADD COLUMN finalized_height INTEGER NOT NULL DEFAULT 0",
+        )?;
+        add_column(
+            &conn,
+            "capabilities",
+            "ALTER TABLE nodes ADD COLUMN capabilities TEXT NOT NULL DEFAULT ''",
+        )?;
         Ok(Self { conn })
     }
 
@@ -114,8 +139,9 @@ impl RegistryStore {
                     network_id=?1, chain_id=?2, p2p_multiaddr=?3, rpc_public_url=?4,
                     service_url=?5, node_type=?6, status=?7, last_heartbeat=?8,
                     software_version=?9, sequence=?10, ttl_secs=?11, primary_rpc=?12,
-                    produces_blocks=?13
-                 WHERE peer_id=?14",
+                    produces_blocks=?13, genesis_hash=?14, block_height=?15,
+                    finalized_height=?16, capabilities=?17
+                 WHERE peer_id=?18",
                 params![
                     rec.network_id,
                     rec.chain_id,
@@ -130,6 +156,10 @@ impl RegistryStore {
                     rec.ttl_secs,
                     i64::from(rec.primary_rpc),
                     i64::from(rec.produces_blocks),
+                    rec.genesis_hash,
+                    rec.block_height,
+                    rec.finalized_height,
+                    rec.capabilities,
                     rec.peer_id,
                 ],
             )
@@ -139,8 +169,9 @@ impl RegistryStore {
                 "INSERT INTO nodes (
                     peer_id, network_id, chain_id, p2p_multiaddr, rpc_public_url, service_url,
                     node_type, status, last_heartbeat, registered_at, software_version,
-                    public_key_hex, sequence, ttl_secs, primary_rpc, produces_blocks
-                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                    public_key_hex, sequence, ttl_secs, primary_rpc, produces_blocks,
+                    genesis_hash, block_height, finalized_height, capabilities
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
                 params![
                     rec.peer_id,
                     rec.network_id,
@@ -158,6 +189,10 @@ impl RegistryStore {
                     rec.ttl_secs,
                     i64::from(rec.primary_rpc),
                     i64::from(rec.produces_blocks),
+                    rec.genesis_hash,
+                    rec.block_height,
+                    rec.finalized_height,
+                    rec.capabilities,
                 ],
             )
             .map_err(|_| UpsertError::Storage)?;
@@ -172,7 +207,8 @@ impl RegistryStore {
             .prepare(
                 "SELECT peer_id, network_id, chain_id, p2p_multiaddr, rpc_public_url, service_url,
                         node_type, status, last_heartbeat, registered_at, software_version,
-                        public_key_hex, sequence, ttl_secs, primary_rpc, produces_blocks
+                        public_key_hex, sequence, ttl_secs, primary_rpc, produces_blocks,
+                        genesis_hash, block_height, finalized_height, capabilities
                  FROM nodes ORDER BY registered_at ASC LIMIT 500",
             )
             .map_err(|_| StoreError::Storage)?;
@@ -236,7 +272,8 @@ fn load_row(conn: &Connection, peer_id: &str) -> Result<Option<Row>, StoreError>
     conn.query_row(
         "SELECT peer_id, network_id, chain_id, p2p_multiaddr, rpc_public_url, service_url,
                 node_type, status, last_heartbeat, registered_at, software_version,
-                public_key_hex, sequence, ttl_secs, primary_rpc, produces_blocks
+                public_key_hex, sequence, ttl_secs, primary_rpc, produces_blocks,
+                genesis_hash, block_height, finalized_height, capabilities
          FROM nodes WHERE peer_id=?1",
         params![peer_id],
         map_row,
@@ -265,8 +302,27 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
             sequence: row.get::<_, i64>(12)? as u64,
             primary_rpc: row.get::<_, i64>(14)? != 0,
             produces_blocks: row.get::<_, i64>(15)? != 0,
+            genesis_hash: row.get(16)?,
+            block_height: row.get::<_, i64>(17)? as u64,
+            finalized_height: row.get::<_, i64>(18)? as u64,
+            capabilities: parse_capability_token(&row.get::<_, String>(19)?),
         },
     })
+}
+
+fn add_column(conn: &Connection, name: &str, sql: &str) -> Result<(), StoreError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(nodes)")
+        .map_err(|_| StoreError::Storage)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|_| StoreError::Storage)?;
+    for row in rows {
+        if row.map_err(|_| StoreError::Storage)? == name {
+            return Ok(());
+        }
+    }
+    conn.execute_batch(sql).map_err(|_| StoreError::Storage)
 }
 
 fn finish(row: Row, now: u64) -> NodeRecord {
@@ -306,6 +362,10 @@ mod tests {
             ttl_secs: 30,
             primary_rpc: true,
             produces_blocks: true,
+            genesis_hash: "ab".repeat(32),
+            block_height: 8,
+            finalized_height: 7,
+            capabilities: "archive,read,submit".into(),
         }
     }
 

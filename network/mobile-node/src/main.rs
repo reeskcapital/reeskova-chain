@@ -1,7 +1,7 @@
 //! API del botón minar.
 //!
-//! Arranca sin ningún nodo ligado. El primer `POST /mobile/mine` abre el
-//! enlace en 1/4. No hace falta tener la cadena puesta en una terminal.
+//! Arranca sin ningún nodo ligado. El primer `POST /mobile/mine` con la
+//! prueba de una wallet abre el enlace en 1/4.
 
 #![forbid(unsafe_code)]
 
@@ -49,6 +49,10 @@ fn main() -> ExitCode {
     };
     println!("minar {} en {}", nodes.api(), config.bind);
     let _ = std::io::stdout().flush();
+    let probe = local_probe(&config.bind, "/mobile");
+    let key_path = config.state.with_extension("p2p.key");
+    let _announcer =
+        rsc_registry::spawn_from_env(rsc_registry::NodeType::Mobile, &key_path, Some(probe));
     let shared = Arc::new(Mutex::new(nodes));
     for stream in listener.incoming() {
         let stream = match stream {
@@ -62,6 +66,15 @@ fn main() -> ExitCode {
         });
     }
     ExitCode::SUCCESS
+}
+
+fn local_probe(bind: &str, path: &str) -> String {
+    match bind.rsplit_once(':') {
+        Some((host, port)) if host == "0.0.0.0" || host == "::" || host == "[::]" => {
+            format!("http://127.0.0.1:{port}{path}")
+        }
+        _ => format!("http://{bind}{path}"),
+    }
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Config, String> {
@@ -107,7 +120,11 @@ fn open_nodes(config: &Config) -> Result<MobileNodes, String> {
     MobileNodes::load(&config.api, stored).map_err(|err| err.to_string())
 }
 
-fn serve_client(mut stream: TcpStream, nodes: &Mutex<MobileNodes>, state: &PathBuf) -> Result<(), ()> {
+fn serve_client(
+    mut stream: TcpStream,
+    nodes: &Mutex<MobileNodes>,
+    state: &PathBuf,
+) -> Result<(), ()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let (method, path, body) = read_request(&mut stream)?;
     let (status, payload) = {
@@ -173,7 +190,10 @@ fn handle(method: &str, path: &str, body: &str, nodes: &mut MobileNodes) -> (u16
         ("GET", "/mobile") => (200, state_json(nodes, None)),
         ("POST", "/mine") => post_mine(body, nodes),
         ("POST", "/stop") => post_stop(body, nodes),
-        _ if path_name(path) == "/mobile" || path_name(path) == "/mine" || path_name(path) == "/stop" => {
+        _ if path_name(path) == "/mobile"
+            || path_name(path) == "/mine"
+            || path_name(path) == "/stop" =>
+        {
             (405, error_json("método"))
         }
         _ => (404, error_json("ruta")),
@@ -191,7 +211,7 @@ fn path_name(path: &str) -> &str {
 }
 
 fn post_mine(body: &str, nodes: &mut MobileNodes) -> (u16, String) {
-    let user = match user_from(body) {
+    let user = match wallet_from(body) {
         Ok(user) => user,
         Err(message) => return (400, error_json(message)),
     };
@@ -202,7 +222,7 @@ fn post_mine(body: &str, nodes: &mut MobileNodes) -> (u16, String) {
 }
 
 fn post_stop(body: &str, nodes: &mut MobileNodes) -> (u16, String) {
-    let user = match user_from(body) {
+    let user = match wallet_from(body) {
         Ok(user) => user,
         Err(message) => return (400, error_json(message)),
     };
@@ -212,17 +232,23 @@ fn post_stop(body: &str, nodes: &mut MobileNodes) -> (u16, String) {
     }
 }
 
-fn user_from(body: &str) -> Result<String, &'static str> {
+fn wallet_from(body: &str) -> Result<String, &'static str> {
     let value: serde_json::Value = serde_json::from_str(body).map_err(|_| "json")?;
-    let user = value
-        .get("user")
+    let address = value
+        .get("address")
         .and_then(|item| item.as_str())
-        .ok_or("usuario")?;
-    let user = user.trim();
-    if user.is_empty() || user.len() > 128 {
-        return Err("usuario");
-    }
-    Ok(user.to_string())
+        .ok_or("firma")?;
+    let public_key = value
+        .get("public_key")
+        .and_then(|item| item.as_str())
+        .ok_or("firma")?;
+    let signature = value
+        .get("signature")
+        .and_then(|item| item.as_str())
+        .ok_or("firma")?;
+    let proof = rsc_wallet::operator::OperatorProof::verify_hex(address, public_key, signature)
+        .map_err(|_| "firma")?;
+    Ok(proof.address().to_string())
 }
 
 fn state_json(nodes: &MobileNodes, step: Option<&MineStep>) -> String {
@@ -357,12 +383,11 @@ mod tests {
         assert_eq!(idle["partial_quarters"], 0);
         assert_eq!(idle["links"].as_array().unwrap().len(), 0);
 
-        let (status, body) = handle(
-            "POST",
-            "/mobile/mine",
-            r#"{"user":"rsc-button"}"#,
-            &mut nodes,
-        );
+        let (status, unsigned) = handle("POST", "/mobile/mine", r#"{"user":"rsc"}"#, &mut nodes);
+        assert_eq!(status, 400);
+        assert!(unsigned.contains("firma"));
+
+        let (status, body) = handle("POST", "/mobile/mine", &signed_link(), &mut nodes);
         assert_eq!(status, 200);
         let body: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["changed"], true);
@@ -372,5 +397,15 @@ mod tests {
         assert_eq!(body["links"][0]["quarters"], 1);
         assert_eq!(body["links"][0]["open"], false);
         assert_eq!(path_name("/mobile/stop"), "/stop");
+    }
+
+    fn signed_link() -> String {
+        let (_wallet, proof) = rsc_wallet::operator::OperatorProof::create().unwrap();
+        serde_json::json!({
+            "address": proof.address(),
+            "public_key": proof.public_key_hex(),
+            "signature": proof.signature_hex(),
+        })
+        .to_string()
     }
 }
