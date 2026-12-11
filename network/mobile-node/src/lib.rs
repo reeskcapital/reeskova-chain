@@ -10,9 +10,17 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rsc_node_tiers::{NodeTier, TierCapacity, MOBILE_QUARTERS_PER_NODE};
+
+/// 0,000001 RSK por minuto de un nodo 4/4, en unidades de `10^18`.
+///
+/// Un cuarto (1/4) cobra la cuarta parte. El minuto `n` cobra `1/n` de esa
+/// base: el primero es el más alto y cada minuto siguiente paga menos.
+pub const MOBILE_NODE_PER_MINUTE: u128 = 1_000_000_000_000;
 
 /// Usuarios que hacen falta para ligar un nodo para siempre.
 ///
@@ -101,6 +109,8 @@ pub struct StoredNodes {
     pub sealed: Vec<StoredNode>,
     pub committed: Vec<String>,
     pub pending: Vec<String>,
+    /// Unix de cuando cada minero pulsó minar. Vacío en estados viejos.
+    pub started: BTreeMap<String, u64>,
 }
 
 /// Usuarios minando y los nodos que ya quedaron autónomos.
@@ -117,6 +127,8 @@ pub struct MobileNodes {
     committed: Vec<String>,
     /// Cuartos del nodo que aún no llega a cuatro.
     pending: Vec<String>,
+    /// Unix en que cada usuario empezó este turno de minería.
+    started: BTreeMap<String, u64>,
 }
 
 impl MobileNodes {
@@ -131,6 +143,7 @@ impl MobileNodes {
             sealed: Vec::new(),
             committed: Vec::new(),
             pending: Vec::new(),
+            started: BTreeMap::new(),
         })
     }
 
@@ -141,13 +154,46 @@ impl MobileNodes {
 
     /// El usuario empieza a minar y ocupa un cuarto.
     pub fn mine(&mut self, user: &str) -> Result<MineStep, MobileNodeError> {
+        self.mine_at(user, unix_now())
+    }
+
+    /// Igual que [`Self::mine`], con el reloj que usa la recompensa.
+    pub fn mine_at(&mut self, user: &str, now: u64) -> Result<MineStep, MobileNodeError> {
         let user = user_id(user)?;
         if self.is_mining(&user) {
             return Ok(self.step(false, None));
         }
-        self.pending.push(user);
+        self.pending.push(user.clone());
+        self.started.insert(user, now);
         let opened = self.seal_if_complete();
         Ok(self.step(true, opened))
+    }
+
+    /// Unidades ya ganadas por ese cuarto hasta `now`.
+    ///
+    /// El minuto en curso cuenta. Quien acaba de pulsar minar ya ve el
+    /// primer minuto: `0,00000025` RSK.
+    pub fn reward_units(&self, user: &str, now: u64) -> u128 {
+        let Ok(user) = user_id(user) else {
+            return 0;
+        };
+        if !self.is_mining(&user) {
+            return 0;
+        }
+        let started = self.started.get(&user).copied().unwrap_or(now);
+        let start = if started == 0 || started > now { now } else { started };
+        let minutes = now.saturating_sub(start) / 60 + 1;
+        quarter_reward(minutes.min(1_000_000))
+    }
+
+    /// Minutos enteros ya cumplidos más el minuto en curso.
+    pub fn reward_minutes(&self, user: &str, now: u64) -> u64 {
+        let Ok(user) = user_id(user) else {
+            return 0;
+        };
+        let started = self.started.get(&user).copied().unwrap_or(now);
+        let start = if started == 0 || started > now { now } else { started };
+        now.saturating_sub(start) / 60 + 1
     }
 
     /// El usuario deja de minar.
@@ -158,10 +204,12 @@ impl MobileNodes {
         let user = user_id(user)?;
         if let Some(position) = self.pending.iter().position(|miner| miner == &user) {
             self.pending.remove(position);
+            self.started.remove(&user);
             return Ok(self.step(true, None));
         }
         if let Some(position) = self.committed.iter().position(|miner| miner == &user) {
             self.committed.remove(position);
+            self.started.remove(&user);
             return Ok(self.step(true, None));
         }
         Ok(self.step(false, None))
@@ -180,6 +228,7 @@ impl MobileNodes {
                 .collect(),
             committed: self.committed.clone(),
             pending: self.pending.clone(),
+            started: self.started.clone(),
         }
     }
 
@@ -225,6 +274,12 @@ impl MobileNodes {
             }
             busy.push(miner.clone());
             nodes.pending.push(miner);
+        }
+        for miner in nodes.pending.iter().chain(nodes.committed.iter()) {
+            nodes
+                .started
+                .entry(miner.clone())
+                .or_insert(*stored.started.get(miner).unwrap_or(&0));
         }
         nodes.seal_if_complete();
         Ok(nodes)
@@ -312,9 +367,27 @@ fn user_id(user: &str) -> Result<String, MobileNodeError> {
     Ok(user.to_string())
 }
 
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// Suma `base/4/n` del minuto 1 al `minutes`.
+pub fn quarter_reward(minutes: u64) -> u128 {
+    let mut total = 0u128;
+    let mut minute = 1u64;
+    while minute <= minutes {
+        total = total.saturating_add(MOBILE_NODE_PER_MINUTE / 4 / u128::from(minute));
+        minute += 1;
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MobileNodeError, MobileNodes, QUARTERS_PER_NODE};
+    use super::{quarter_reward, MobileNodeError, MobileNodes, MOBILE_NODE_PER_MINUTE, QUARTERS_PER_NODE};
 
     /// Bootstrap público (failover en apps). Debe estar vivo en ops.
     const API: &str = "https://rpc.reeskova-chain.xyz/rpc";
@@ -497,8 +570,23 @@ mod tests {
                 sealed: Vec::new(),
                 committed: vec!["nadie".into()],
                 pending: Vec::new(),
+                started: std::collections::BTreeMap::new(),
             },
         )
         .is_err());
+    }
+
+    #[test]
+    fn one_quarter_earns_the_first_minute_and_the_next_pays_less() {
+        let mut pool = open_pool();
+        pool.mine_at("rsc-one", 1_000).unwrap();
+        let first = pool.reward_units("rsc-one", 1_000);
+        assert_eq!(first, MOBILE_NODE_PER_MINUTE / 4);
+        let two = pool.reward_units("rsc-one", 1_000 + 60);
+        assert_eq!(two, quarter_reward(2));
+        assert!(two - first < first);
+        assert_eq!(pool.reward_units("rsc-one", 1_000 + 120), quarter_reward(3));
+        pool.stop("rsc-one").unwrap();
+        assert_eq!(pool.reward_units("rsc-one", 1_000 + 120), 0);
     }
 }

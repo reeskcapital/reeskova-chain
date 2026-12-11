@@ -27,6 +27,7 @@ services:
       - "80:80"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../../apps/explorer:/srv/explorer:ro
       - chain-data:/srv/rsc:ro
       - caddy-data:/data
       - caddy-config:/config

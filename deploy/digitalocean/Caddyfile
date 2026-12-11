@@ -14,12 +14,32 @@ http://{$RSC_PUBLIC_HOST} {
 		file_server
 	}
 
-	handle {
+	@api path /rpc /rpc/* /health /swap /swap/* /wallet /wallet/* /mobile /mobile/* /community /community/*
+	handle @api {
 		reverse_proxy chain:8544 {
 			transport http {
 				dial_timeout 3s
 				response_header_timeout 12s
 			}
 		}
+	}
+
+	handle /network /network/* {
+		respond "not found" 404
+	}
+
+	handle /explorer {
+		redir * /explorer/ 308
+	}
+	handle_path /explorer/* {
+		root * /srv/explorer
+		try_files {path} /index.html
+		file_server
+	}
+
+	handle {
+		root * /srv/explorer
+		try_files {path} /index.html
+		file_server
 	}
 }

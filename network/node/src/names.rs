@@ -58,6 +58,29 @@ impl NameBook {
     }
 }
 
+pub fn ensure_public_name(
+    book: &NameBook,
+    name: &str,
+    address: &str,
+    account_id: &str,
+    public_key: &str,
+) {
+    if book.lookup(name).is_ok() {
+        return;
+    }
+    let Ok((_, display)) = normalize(name) else {
+        return;
+    };
+    let _ = book.insert(NameRecord {
+        name: display,
+        address: address.to_string(),
+        account_id: account_id.to_string(),
+        public_key: public_key.to_string(),
+        password_salt: String::new(),
+        password_hash: String::new(),
+    });
+}
+
 /// 8 a 128 caracteres. No se recorta: el espacio forma parte de la contraseña.
 pub fn accept_password(password: &str) -> Result<(), ()> {
     let len = password.chars().count();

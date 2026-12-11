@@ -14,11 +14,9 @@ use rsc_chain::{
     RawTransaction, RocksDbChainStore,
 };
 use rsc_consensus::{
-    ConsensusConfig, ConsensusEngine, FinalityProof, NetworkMode, ParticipationScore,
-    QuorumCertificate, ValidatorRecord, ValidatorSet, VotePhase,
+    ConsensusConfig, ConsensusEngine, ConsensusEvent, ConsensusPhase, FinalityProof, NetworkMode,
+    ParticipationScore, QuorumCertificate, ValidatorRecord, ValidatorSet, Vote, VotePhase,
 };
-#[cfg(test)]
-use rsc_consensus::{ConsensusEvent, ConsensusPhase, Vote};
 use rsc_core::{AccountId, BlockHash, BlockHeight, Hash, Nonce, Timestamp};
 use rsc_execution::{ExecutionConfig, ExecutionEngine};
 use rsc_genesis::GenesisAllocationCategory;
@@ -87,7 +85,7 @@ struct Config {
     /// `--rpc-cors <origin>`, repetible. Vacío desactiva CORS.
     rpc_cors: Vec<String>,
     /// URL pública de este nodo (`--rpc-public-url` / `RSC_RPC_PUBLIC_URL`).
-    /// Se anuncia en `rsc_getRpcEndpoints` y `GET /network`.
+    /// Se anuncia en el registro interno. `rsc_getRpcEndpoints` no publica URLs.
     rpc_public_url: Option<String>,
     /// Semillas RPC (`--rpc-seed` repetible / `RSC_RPC_SEEDS` CSV / `rpc-seeds.json`).
     rpc_seeds: Vec<String>,
@@ -101,12 +99,14 @@ struct Config {
     join_public: bool,
 }
 
-const PUBLIC_RPC: &str = "http://rpc.reeskova-chain.xyz/rpc";
-const PUBLIC_ORIGIN: &str = "http://rpc.reeskova-chain.xyz";
-const PUBLIC_PEER_URL: &str = "http://rpc.reeskova-chain.xyz/peer";
+const PUBLIC_HOST: &str = "137.184.37.72";
+const PUBLIC_RPC: &str = "http://137.184.37.72/rpc";
+const PUBLIC_ORIGIN: &str = "http://137.184.37.72";
+const PUBLIC_PEER_URL: &str = "http://137.184.37.72/peer";
 const EMBEDDED_GENESIS: &str = include_str!("../../../deploy/public-rpc/var/genesis.json");
 
 fn main() -> ExitCode {
+    arm_network_keeper();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -114,6 +114,20 @@ fn main() -> ExitCode {
             pause_if_console();
             ExitCode::from(1)
         }
+    }
+}
+
+/// `rsc-nodo-red.exe` es el mismo programa con otro nombre: copia la cadena,
+/// liga la wallet y sella cuando el productor público lleva un rato callado.
+fn arm_network_keeper() {
+    let Ok(path) = std::env::current_exe() else {
+        return;
+    };
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return;
+    };
+    if stem.eq_ignore_ascii_case("rsc-nodo-red") {
+        std::env::set_var("RSC_KEEP_NETWORK", "1");
     }
 }
 
@@ -136,9 +150,23 @@ fn run() -> Result<(), String> {
     let db = Arc::new(open_database(&config).map_err(|err| err.to_string())?);
     let (state, store) = share_database(db).map_err(|err| err.to_string())?;
     ensure_tip(&state, &store, &config)?;
+    ensure_usdt_pool(&store, &config)?;
     rebuild_ledger(&store)?;
     let (pool, execution) = open_pool(&store)?;
     let consensus = open_observer(&store, &config)?;
+    let consensus = match consensus {
+        Some(engine) => Some(engine),
+        None if std::env::var("RSC_BLOCK_PRODUCER").ok().as_deref() == Some("1") => {
+            match open_producer_engine(&store, &config.data_dir) {
+                Ok(engine) => Some(engine),
+                Err(err) => {
+                    eprintln!("validador: {err}");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
     note_local_chain(&store, consensus.is_some())?;
     let _ = execution;
     serve_rpc(&config, state, store, consensus, pool)
@@ -299,6 +327,81 @@ fn apply_amm_genesis(db: Arc<RscDatabase>, genesis: &Genesis) -> Result<(), Stri
             .map_err(|err| err.to_string())?;
     }
     Ok(())
+}
+
+/// 1 RSK de inventario contra 1 USDT de colateral. El precio de apertura es 1.
+const COLLATERAL_RSK: u128 = 1_000_000_000_000_000_000;
+/// 1 USDT, con 6 decimales.
+const COLLATERAL_USDT: u128 = 1_000_000;
+
+/// Registra RSK y USDT y abre el pool si todavía no existe.
+///
+/// El génesis ya sellado no se reescribe. El colateral USDT vive en el ledger
+/// del swap, no en el saldo nativo de la cuenta.
+fn ensure_usdt_pool(store: &RocksDbChainStore, config: &Config) -> Result<(), String> {
+    let Some(genesis) = load_optional_genesis(config) else {
+        return Ok(());
+    };
+    let Some(account) = genesis.initial_accounts.first().map(|item| item.account_id) else {
+        return Ok(());
+    };
+    let db = store.database();
+    let state = State::open(Arc::clone(&db)).map_err(|err| err.to_string())?;
+    let runtime = AmmRuntime::new(Arc::clone(&db), state);
+    let rsk = rsc_amm::AssetId(rsc_genesis::typed_native_asset_id());
+    let usdt = rsc_amm::AssetId(rsc_genesis::usdt_asset_id());
+    let fee = rsc_amm::FeeBps::new(rsc_amm::DEFAULT_SWAP_FEE_BPS).map_err(|err| err.to_string())?;
+    if runtime
+        .load_store()
+        .map_err(|err| err.to_string())?
+        .pools
+        .pool_exists(rsk, usdt, fee)
+    {
+        return Ok(());
+    }
+    register_swap_asset(&runtime, rsk, 18, "RSK")?;
+    register_swap_asset(&runtime, usdt, 6, "USDT")?;
+    let mut governors = runtime
+        .load_store()
+        .map_err(|err| err.to_string())?
+        .governors;
+    if !governors.contains(&account) {
+        governors.push(account);
+        runtime
+            .set_governors(governors)
+            .map_err(|err| err.to_string())?;
+    }
+    runtime
+        .credit_asset(account, rsk, rsc_core::Amount(COLLATERAL_RSK))
+        .map_err(|err| err.to_string())?;
+    runtime
+        .credit_asset(account, usdt, rsc_core::Amount(COLLATERAL_USDT))
+        .map_err(|err| err.to_string())?;
+    runtime
+        .open_collateral_pool(
+            account,
+            rsk,
+            usdt,
+            rsc_core::Amount(COLLATERAL_RSK),
+            rsc_core::Amount(COLLATERAL_USDT),
+        )
+        .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+fn register_swap_asset(
+    runtime: &AmmRuntime,
+    asset: rsc_amm::AssetId,
+    decimals: u8,
+    symbol: &str,
+) -> Result<(), String> {
+    let ledger = runtime.load_assets().map_err(|err| err.to_string())?;
+    if ledger.is_registered(&rsc_amm::native::assets_asset_id(asset)) {
+        return Ok(());
+    }
+    runtime
+        .register_asset(asset, decimals, symbol)
+        .map_err(|err| err.to_string())
 }
 
 fn persist_network_parameters(db: &RscDatabase, params: &NetworkParameters) -> Result<(), String> {
@@ -1561,8 +1664,143 @@ fn settlement_engine(store: &RocksDbChainStore) -> Result<ConsensusEngine, Strin
     .map_err(|err| err.to_string())
 }
 
-/// Sella un bloque y liquida el día. Solo corre con la wallet de `operator.json`:
-/// esa cuenta es el proposer y es quien puede cobrar. Sin wallet no hay bloque.
+fn validator_key_path(data_dir: &str) -> PathBuf {
+    PathBuf::from(data_dir).join("validator.key")
+}
+
+fn load_or_create_validator_key(data_dir: &str) -> Result<rsc_crypto::PrivateKey, String> {
+    let path = validator_key_path(data_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    if path.exists() {
+        let bytes = std::fs::read(&path).map_err(|err| err.to_string())?;
+        return rsc_crypto::PrivateKey::from_bytes(&bytes).map_err(|err| err.to_string());
+    }
+    let key = rsc_crypto::PrivateKey::generate().map_err(|err| err.to_string())?;
+    let temporary = path.with_extension("key.tmp");
+    std::fs::write(&temporary, key.to_bytes()).map_err(|err| err.to_string())?;
+    std::fs::rename(&temporary, &path).map_err(|err| err.to_string())?;
+    Ok(key)
+}
+
+fn validator_account(key: &rsc_crypto::PrivateKey) -> AccountId {
+    AccountId::from(derive_account_id(&key.key_id()))
+}
+
+fn open_producer_engine(
+    store: &RocksDbChainStore,
+    data_dir: &str,
+) -> Result<ConsensusEngine, String> {
+    let key = load_or_create_validator_key(data_dir)?;
+    let tip = store
+        .get_canonical_tip()
+        .map_err(|err| err.to_string())?
+        .ok_or("falta tip")?;
+    let block = store
+        .get_block(&tip)
+        .map_err(|err| err.to_string())?
+        .ok_or("bloque ausente")?;
+    let height = block
+        .header
+        .height
+        .0
+        .checked_add(1)
+        .ok_or("altura distinta")?;
+    ConsensusEngine::new(
+        ConsensusConfig {
+            committee_size: 1,
+            epoch_length: 1,
+            min_validator_weight: 1,
+            max_validator_weight: 1,
+            min_validators_for_distributed: 1,
+        },
+        ValidatorSet {
+            validators: vec![ValidatorRecord {
+                id: validator_account(&key),
+                owner_key_id: key.key_id(),
+                owner_public_key: key.public_key(),
+                voting_power: 1,
+                participation_score: ParticipationScore(0),
+                eligible: true,
+            }],
+            mode: NetworkMode::Bootstrap,
+        },
+        Hash::ZERO,
+        validator_account(&key),
+        height,
+    )
+    .map_err(|err| err.to_string())
+}
+
+fn certify_producer_tip(
+    state: &State,
+    store: &RocksDbChainStore,
+    consensus: &mut ConsensusEngine,
+    data_dir: &str,
+) -> Result<(), String> {
+    let key = load_or_create_validator_key(data_dir)?;
+    let tip = store
+        .get_canonical_tip()
+        .map_err(|err| err.to_string())?
+        .ok_or("falta tip")?;
+    let block = store
+        .get_block(&tip)
+        .map_err(|err| err.to_string())?
+        .ok_or("bloque ausente")?;
+    if block.header.height.0 != consensus.state().height
+        || block.header.proposer != validator_account(&key)
+    {
+        return Ok(());
+    }
+    let engine = consensus.state();
+    if engine.phase != ConsensusPhase::NewView
+        || engine.view != 0
+        || engine.proposal.is_some()
+        || engine.locked.is_some()
+    {
+        return Ok(());
+    }
+    let event = consensus
+        .receive_proposal(&block, None)
+        .map_err(|err| err.to_string())?;
+    if event != ConsensusEvent::ProposalAccepted {
+        return Err("propuesta no aceptada".into());
+    }
+    let prepare = consensus
+        .create_vote(VotePhase::Prepare, &key)
+        .map_err(|err| err.to_string())?;
+    let event = consensus
+        .receive_vote(prepare)
+        .map_err(|err| err.to_string())?;
+    if event != ConsensusEvent::QuorumReached(VotePhase::Prepare) {
+        return Err("quorum distinto".into());
+    }
+    let precommit = consensus
+        .create_vote(VotePhase::PreCommit, &key)
+        .map_err(|err| err.to_string())?;
+    let event = consensus
+        .receive_vote(precommit)
+        .map_err(|err| err.to_string())?;
+    if event != ConsensusEvent::QuorumReached(VotePhase::PreCommit) {
+        return Err("quorum distinto".into());
+    }
+    let commit = consensus
+        .create_vote(VotePhase::Commit, &key)
+        .map_err(|err| err.to_string())?;
+    let event = consensus
+        .receive_vote(commit)
+        .map_err(|err| err.to_string())?;
+    let ConsensusEvent::BlockFinalized(proof) = event else {
+        return Err("finality distinta".into());
+    };
+    rsc_consensus::verify_commit_chain(&proof, &consensus.state().committee)
+        .map_err(|err| err.to_string())?;
+    apply_finalized(state, store, consensus, &proof)
+}
+
+/// Sella un bloque y liquida el día. Hace falta la wallet de `operator.json`.
+/// El proposer del bloque es la clave de `validator.key`, que también firma la finalidad.
 fn extend_linked_chain(
     state: &State,
     store: &RocksDbChainStore,
@@ -1573,7 +1811,10 @@ fn extend_linked_chain(
     let Some(seat) = operator_seat(data_dir)? else {
         return Ok(());
     };
-    let proposer = seat.accounts().into_iter().next().unwrap_or(AccountId::ZERO);
+    let proposer = match load_or_create_validator_key(data_dir) {
+        Ok(key) => validator_account(&key),
+        Err(_) => seat.accounts().into_iter().next().unwrap_or(AccountId::ZERO),
+    };
     if proposer == AccountId::ZERO {
         return Ok(());
     }
@@ -1772,7 +2013,6 @@ fn accept_commit(consensus: &mut ConsensusEngine, vote: &Vote) -> Result<Finalit
     Ok(proof)
 }
 
-#[cfg(test)]
 fn apply_finalized(
     state: &State,
     store: &RocksDbChainStore,
@@ -2006,7 +2246,7 @@ struct NodeRpc {
     chain: Arc<Mutex<ChainBody>>,
     pool: Arc<Mempool>,
     wallets: Arc<Mutex<VecDeque<WalletOpening>>>,
-    /// Directorio discovery: self + seeds (+ file). Sin API fija obligatoria.
+    #[allow(dead_code)]
     rpc_endpoints: Vec<RpcEndpoint>,
     names: Arc<names::NameBook>,
     outbound: Arc<Mutex<Option<NetworkHandle>>>,
@@ -2061,6 +2301,15 @@ fn shared_chain(
     let names = Arc::new(names::NameBook::open(
         PathBuf::from(&config.data_dir).join("wallet-names.json"),
     ));
+    if let Some(proof) = operator.as_ref() {
+        names::ensure_public_name(
+            &names,
+            "reeskova",
+            proof.address(),
+            &proof.account_id_hex(),
+            &proof.public_key_hex(),
+        );
+    }
     let node = Arc::new(NodeRpc {
         network_id: config.network_id.clone(),
         chain_id: config.chain_id,
@@ -2644,7 +2893,7 @@ fn serve_rpc(
             let mut rpc =
                 tokio::spawn(async move { server.run().await.map_err(|err| err.to_string()) });
             wait_rpc(&mut rpc, bind).await?;
-            eprintln!("rpc bind {bind} GET /health GET /network GET /swap POST /rpc");
+            eprintln!("rpc bind {bind} GET /health GET /swap POST /rpc");
             let peer_file = std::path::Path::new(&data_dir).join("peer.txt");
             std::env::set_var("RSC_PEER_FILE", &peer_file);
             let key_path = std::path::Path::new(&data_dir).join("p2p.key");
@@ -2676,6 +2925,8 @@ fn serve_rpc(
                 genesis_hash.clone(),
             );
             let produce = std::env::var("RSC_BLOCK_PRODUCER").ok().as_deref() == Some("1");
+            let keep_network = std::env::var("RSC_KEEP_NETWORK").ok().as_deref() == Some("1");
+            let started = std::time::Instant::now();
             let wallets = Arc::clone(&wallets);
             let mut tick =
                 tokio::time::interval(std::time::Duration::from_secs(BLOCK_INTERVAL_SECS));
@@ -2717,7 +2968,7 @@ fn serve_rpc(
                         }
                     }
                     _ = tick.tick() => {
-                        let body = match chain.lock() {
+                        let mut body = match chain.lock() {
                             Ok(body) => body,
                             Err(err) => return Err(err.to_string()),
                         };
@@ -2739,7 +2990,10 @@ fn serve_rpc(
                             handle.set_progress(&genesis_hash, height, finalized);
                         }
                         let _ = refresh_security_roster(&body.store, &data_dir);
-                        if produce {
+                        if produce
+                            || (keep_network
+                                && keeper_should_seal(&body.store, &data_dir, started.elapsed()))
+                        {
                             if let Err(err) = extend_linked_chain(
                                 &body.state,
                                 &body.store,
@@ -2748,6 +3002,20 @@ fn serve_rpc(
                                 &data_dir,
                             ) {
                                 eprintln!("sello: {err}");
+                            }
+                            if produce {
+                                let ChainBody {
+                                    state,
+                                    store,
+                                    consensus,
+                                } = &mut *body;
+                                if let Some(engine) = consensus.as_mut() {
+                                    if let Err(err) =
+                                        certify_producer_tip(state, store, engine, &data_dir)
+                                    {
+                                        eprintln!("finalidad: {err}");
+                                    }
+                                }
                             }
                         }
                     }
@@ -3166,14 +3434,14 @@ impl NodeService for NodeRpc {
             network_id: self.network_id.clone(),
             chain_id: self.chain_id.to_string(),
             protocol_version: block.header.version.to_string(),
-            sync_status: "ready".into(),
+            sync_status: "synced".into(),
             latest_height: block.header.height.0,
             latest_block_hash: hash_hex(&hash),
         })
     }
 
     fn rpc_endpoints(&self) -> ServiceFut<'_, Vec<RpcEndpoint>> {
-        ready(self.rpc_endpoints.clone())
+        ready(Vec::new())
     }
 
     fn status(&self) -> ServiceFut<'_, RpcStatus> {
@@ -3257,6 +3525,13 @@ impl NodeService for NodeRpc {
         if save_operator(&self.operator_path, &proof).is_err() {
             return failed(ServiceError::Internal);
         }
+        names::ensure_public_name(
+            &self.names,
+            "reeskova",
+            proof.address(),
+            &proof.account_id_hex(),
+            &proof.public_key_hex(),
+        );
         let phrase = wallet.seed_phrase().to_string();
         if let Ok(opening) = creation_transaction(&wallet) {
             offer_account(self, opening);
@@ -3284,6 +3559,13 @@ impl NodeService for NodeRpc {
         if save_operator(&self.operator_path, &proof).is_err() {
             return failed(ServiceError::Internal);
         }
+        names::ensure_public_name(
+            &self.names,
+            "reeskova",
+            proof.address(),
+            &proof.account_id_hex(),
+            &proof.public_key_hex(),
+        );
         if let Ok(opening) = creation_transaction(&wallet) {
             offer_account(self, opening);
         }
@@ -3316,6 +3598,13 @@ impl NodeService for NodeRpc {
         if save_operator(&self.operator_path, &proof).is_err() {
             return failed(ServiceError::Internal);
         }
+        names::ensure_public_name(
+            &self.names,
+            "reeskova",
+            proof.address(),
+            &proof.account_id_hex(),
+            &proof.public_key_hex(),
+        );
         let response = link_response(Some(&proof), "");
         *guard = Some(proof);
         ready(response)
@@ -3623,7 +3912,7 @@ impl ConsensusService for NodeRpc {
             };
             validators.push(RpcValidator {
                 validator_id: encode_hex(&member.validator_id.0),
-                public_key: String::new(),
+                public_key: encode_hex(&member.public_key.to_bytes()),
                 voting_power,
                 status: "eligible".into(),
             });
@@ -3926,7 +4215,11 @@ fn parse_args_with_rpc_env(
     let join_public =
         data_dir.is_none() && network_id.is_none() && chain_id.is_none() && genesis.is_none();
     if join_public {
-        data_dir = Some(default_data_dir()?);
+        data_dir = Some(if std::env::var("RSC_KEEP_NETWORK").ok().as_deref() == Some("1") {
+            keeper_data_dir()?
+        } else {
+            default_data_dir()?
+        });
         network_id = Some("rsc-public".into());
         chain_id = Some(3);
         if !bind_was_set {
@@ -3956,6 +4249,48 @@ fn parse_args_with_rpc_env(
         registry_url,
         join_public,
     })
+}
+
+fn keeper_data_dir() -> Result<String, String> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map_err(|_| "falta el directorio del usuario".to_string())?;
+    Ok(std::path::Path::new(&home)
+        .join(".rsc-chain")
+        .join("red")
+        .to_string_lossy()
+        .into_owned())
+}
+
+fn keeper_should_seal(store: &RocksDbChainStore, data_dir: &str, elapsed: std::time::Duration) -> bool {
+    if elapsed < std::time::Duration::from_secs(60) {
+        return false;
+    }
+    let Ok(Some(tip)) = store.get_canonical_tip() else {
+        return false;
+    };
+    let Ok(Some(block)) = store.get_block(&tip) else {
+        return false;
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let age = now.saturating_sub(block.header.timestamp.0);
+    age >= 12 + keeper_offset(data_dir)
+}
+
+fn keeper_offset(data_dir: &str) -> u64 {
+    let label = load_operator(&operator_path(data_dir))
+        .ok()
+        .flatten()
+        .map(|proof| proof.address().to_string())
+        .unwrap_or_default();
+    let mut hash = 0u32;
+    for byte in label.bytes() {
+        hash = hash.wrapping_mul(31).wrapping_add(u32::from(byte));
+    }
+    u64::from(hash % 16)
 }
 
 fn default_data_dir() -> Result<String, String> {
@@ -3999,14 +4334,11 @@ fn fetch_public_peer() -> Option<String> {
     use std::io::{Read, Write};
     use std::net::{TcpStream, ToSocketAddrs};
     use std::time::Duration;
-    let address = "rpc.reeskova-chain.xyz:80".to_socket_addrs().ok()?.next()?;
+    let address = (PUBLIC_HOST, 80u16).to_socket_addrs().ok()?.next()?;
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    stream
-        .write_all(
-            b"GET /peer HTTP/1.0\r\nHost: rpc.reeskova-chain.xyz\r\nConnection: close\r\n\r\n",
-        )
-        .ok()?;
+    let request = format!("GET /peer HTTP/1.0\r\nHost: {PUBLIC_HOST}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).ok()?;
     let mut buf = String::new();
     stream.read_to_string(&mut buf).ok()?;
     let body = buf.split("\r\n\r\n").nth(1)?.trim();
@@ -4509,6 +4841,38 @@ mod tests {
                 .policy()
                 .permissionless_creation
         );
+    }
+
+    #[test]
+    fn usdt_pool_opens_on_the_existing_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let mut config = config_at(path, "devnet", 3);
+        config.genesis = Some(write_genesis(dir.path(), 3, derived_account()));
+        let db = Arc::new(open_database(&config).unwrap());
+        let (state, store) = share_database(Arc::clone(&db)).unwrap();
+        super::ensure_tip(&state, &store, &config).unwrap();
+        super::ensure_usdt_pool(&store, &config).unwrap();
+        super::ensure_usdt_pool(&store, &config).unwrap();
+        let runtime = AmmRuntime::new(Arc::clone(&db), State::open(Arc::clone(&db)).unwrap());
+        let rsk = rsc_amm::AssetId(rsc_genesis::typed_native_asset_id());
+        let usdt = rsc_amm::AssetId(rsc_genesis::usdt_asset_id());
+        let fee = rsc_amm::FeeBps::new(30).unwrap();
+        let pool = runtime
+            .load_store()
+            .unwrap()
+            .pools
+            .get_pool_by_pair(rsk, usdt, fee)
+            .unwrap()
+            .clone();
+        assert_eq!(pool.status, rsc_amm::PoolStatus::Active);
+        let (reserve_rsk, reserve_usdt) = if pool.identity.asset_a == rsk {
+            (pool.reserves.reserve_a, pool.reserves.reserve_b)
+        } else {
+            (pool.reserves.reserve_b, pool.reserves.reserve_a)
+        };
+        assert_eq!(reserve_rsk.0, super::COLLATERAL_RSK);
+        assert_eq!(reserve_usdt.0, super::COLLATERAL_USDT);
     }
 
     /// Génesis con governor + assets + policy cerrada; cuenta outsider sin poder de create.

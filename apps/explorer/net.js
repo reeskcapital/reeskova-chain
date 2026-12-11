@@ -2,13 +2,9 @@
 const RscNet = (() => {
   const TESTNET = { network_id: "rsc-public", chain_id: "3" };
   const NOTICE = "Public testnet. Estos activos no tienen valor monetario.";
-  const SEEDS = [
-    "http://127.0.0.1:8545/rpc",
-    "http://rpc.reeskova-chain.xyz/rpc",
-  ];
-  if (location.protocol !== "file:") {
-    SEEDS.unshift(new URL("/rpc", location.origin).href);
-  }
+  const SEEDS = location.protocol === "file:"
+    ? ["http://127.0.0.1:8545/rpc"]
+    : [new URL("/rpc", location.origin).href];
   const COOLDOWN_MS = 8000;
   const endpoints = [];
   const downUntil = new Map();
@@ -32,23 +28,39 @@ const RscNet = (() => {
 
   remember(SEEDS);
 
-  async function once(url, method, params) {
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: seq++,
-        method,
-        params: params || {},
-      }),
-    });
+  async function post(url, body) {
+    let response;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    } catch (_) {
+      const error = new Error("el RPC no respondió");
+      error.transport = true;
+      throw error;
+    }
+    if (response.status === 429) {
+      const error = new Error("el RPC limitó las consultas");
+      error.transport = true;
+      throw error;
+    }
     if (!response.ok) {
       const error = new Error("el RPC no respondió");
       error.transport = true;
       throw error;
     }
-    const body = await response.json();
+    return response.json();
+  }
+
+  async function once(url, method, params) {
+    const body = await post(url, {
+      jsonrpc: "2.0",
+      id: seq++,
+      method,
+      params: params || {},
+    });
     if (body.error) {
       const error = new Error(body.error.message || "error");
       error.code = body.error.code;
@@ -113,13 +125,47 @@ const RscNet = (() => {
         return result;
       } catch (error) {
         last = error;
-        if (error.code === -32000) continue;
+        if (error.code === -32000) throw error;
         if (error.identity) {
           verified.delete(url);
           rejectedUntil.set(url, Date.now() + 60000);
           continue;
         }
         if (error.transport || error.code === -32004) {
+          verified.delete(url);
+          downUntil.set(url, Date.now() + COOLDOWN_MS);
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw last;
+  }
+
+  async function batch(calls) {
+    let last = new Error("ningún RPC de la testnet respondió");
+    for (const url of order()) {
+      try {
+        await accept(url);
+        const ids = calls.map(() => seq++);
+        const body = await post(url, calls.map((item, index) => ({
+          jsonrpc: "2.0",
+          id: ids[index],
+          method: item.method,
+          params: item.params || {},
+        })));
+        const rows = Array.isArray(body) ? body : [body];
+        const byId = new Map(rows.map((row) => [row && row.id, row]));
+        active = url;
+        downUntil.delete(url);
+        return ids.map((id) => {
+          const row = byId.get(id);
+          if (!row || row.error) return null;
+          return row.result;
+        });
+      } catch (error) {
+        last = error;
+        if (error.transport) {
           verified.delete(url);
           downUntil.set(url, Date.now() + COOLDOWN_MS);
           continue;
@@ -165,6 +211,7 @@ const RscNet = (() => {
     TESTNET,
     NOTICE,
     call,
+    batch,
     certifiedFinality,
     endpoints: () => endpoints.slice(),
     active: () => active,

@@ -253,6 +253,10 @@ fn wallet_from(body: &str) -> Result<String, &'static str> {
 
 fn state_json(nodes: &MobileNodes, step: Option<&MineStep>) -> String {
     let state = nodes.state();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
     let links = state
         .links
         .iter()
@@ -267,6 +271,22 @@ fn state_json(nodes: &MobileNodes, step: Option<&MineStep>) -> String {
             })
         })
         .collect::<Vec<_>>();
+    let rewards = state
+        .links
+        .iter()
+        .flat_map(|link| link.miners.iter().map(|miner| (miner.clone(), link.quarters)))
+        .map(|(miner, quarters)| {
+            let units = nodes.reward_units(&miner, now);
+            let minutes = nodes.reward_minutes(&miner, now);
+            serde_json::json!({
+                "miner": miner,
+                "quarters": if quarters == 0 { 0 } else { 1 },
+                "minutes": minutes,
+                "reward_units": units.to_string(),
+                "reward_rsk": rsk_text(units),
+            })
+        })
+        .collect::<Vec<_>>();
     serde_json::json!({
         "changed": step.map(|step| step.changed),
         "opened": step.and_then(|step| step.opened),
@@ -274,10 +294,26 @@ fn state_json(nodes: &MobileNodes, step: Option<&MineStep>) -> String {
         "open_nodes": state.open_nodes,
         "partial_quarters": state.partial_quarters,
         "quarters_per_node": QUARTERS_PER_NODE,
+        "reward_per_minute_rsk": "0.000001",
         "api": nodes.api(),
         "links": links,
+        "rewards": rewards,
     })
     .to_string()
+}
+
+fn rsk_text(units: u128) -> String {
+    const SCALE: u128 = 1_000_000_000_000_000_000;
+    let whole = units / SCALE;
+    let frac = units % SCALE;
+    if frac == 0 {
+        return whole.to_string();
+    }
+    let mut digits = format!("{frac:018}");
+    while digits.ends_with('0') {
+        digits.pop();
+    }
+    format!("{whole}.{digits}")
 }
 
 fn error_json(message: &str) -> String {
@@ -303,6 +339,7 @@ fn save_nodes(path: &PathBuf, nodes: &MobileNodes) -> Result<(), String> {
         "sealed": sealed,
         "committed": stored.committed,
         "pending": stored.pending,
+        "started": stored.started,
     });
     let text = serde_json::to_string(&value).map_err(|err| err.to_string())?;
     let temporary = path.with_extension("json.tmp");
@@ -333,7 +370,21 @@ fn decode_stored(text: &str) -> Result<StoredNodes, String> {
         sealed,
         committed: string_list(value.get("committed"))?,
         pending: string_list(value.get("pending"))?,
+        started: started_map(value.get("started")),
     })
+}
+
+fn started_map(value: Option<&serde_json::Value>) -> std::collections::BTreeMap<String, u64> {
+    let mut started = std::collections::BTreeMap::new();
+    let Some(object) = value.and_then(|item| item.as_object()) else {
+        return started;
+    };
+    for (miner, stamp) in object {
+        if let Some(stamp) = stamp.as_u64() {
+            started.insert(miner.clone(), stamp);
+        }
+    }
+    started
 }
 
 fn string_list(value: Option<&serde_json::Value>) -> Result<Vec<String>, String> {

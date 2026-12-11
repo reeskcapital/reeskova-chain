@@ -1,7 +1,7 @@
 # Primer nodo de RSC Chain para un droplet Linux.
 # La imagen compila en el servidor: en Windows el control de aplicaciones bloquea el build local.
 
-FROM rust:1.88-bookworm AS build
+FROM rust:1.95-bookworm AS build
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -19,6 +19,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY .cargo .cargo
 COPY crates crates
 COPY network network
+COPY deploy/digitalocean/genesis.json deploy/public-rpc/var/genesis.json
 
 RUN cargo build --locked --release \
     -p rsc-node \

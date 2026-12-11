@@ -201,7 +201,7 @@ enum RouteKind {
 }
 
 fn route_kind(path: &str) -> Option<RouteKind> {
-    if path == "/rpc" || path == "/health" || path == "/peer" || path == "/network" || path == "/swap" || path.starts_with("/swap/")
+    if path == "/rpc" || path == "/health" || path == "/peer" || path == "/swap" || path.starts_with("/swap/")
         || path == "/wallet" || path.starts_with("/wallet/")
     {
         Some(RouteKind::Rpc)

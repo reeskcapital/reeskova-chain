@@ -762,6 +762,14 @@ pub fn typed_native_asset_id() -> Hash {
     Hash(*hash(DOMAIN_NATIVE_ASSET).as_bytes())
 }
 
+/// Dominio del USDT interno. Es el colateral del pool, no un depósito bancario.
+const DOMAIN_USDT_ASSET: &[u8] = b"RSC-ASSETS-USDT/V1\0";
+
+/// Identificador del USDT del swap: `SHA-256(RSC-ASSETS-USDT/V1\\0)`.
+pub fn usdt_asset_id() -> Hash {
+    Hash(*hash(DOMAIN_USDT_ASSET).as_bytes())
+}
+
 impl core::fmt::Debug for GenesisHash {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "GenesisHash({})", encode_hex(self.0.as_bytes()))
@@ -1002,6 +1010,15 @@ mod tests {
         let genesis = sample();
         assert_eq!(genesis.validate(), Ok(()));
         assert!(genesis.genesis_hash().is_ok());
+    }
+
+    #[test]
+    fn usdt_asset_id_is_stable_and_distinct_from_native() {
+        assert_eq!(
+            usdt_asset_id().to_hex(),
+            "0xabb80a64de42e782fac9a27d5322024054e3bb9980f95acf50e435b9a5111209"
+        );
+        assert_ne!(usdt_asset_id(), typed_native_asset_id());
     }
 
     #[test]

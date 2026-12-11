@@ -7,6 +7,7 @@ document.getElementById("notice").textContent = RscNet.NOTICE;
 
 let drawnKey = "";
 let drawing = false;
+let redraw = false;
 let certified = null;
 
 function rpc(method, params) {
@@ -59,8 +60,12 @@ function route() {
 }
 
 async function draw() {
-  if (drawing) return;
+  if (drawing) {
+    redraw = true;
+    return;
+  }
   drawing = true;
+  redraw = false;
   let status;
   let info;
   try {
@@ -70,13 +75,13 @@ async function draw() {
   } catch (error) {
     stats.innerHTML = "";
     view.innerHTML = `<p class="error">${esc(error.message)}</p>`;
-    drawing = false;
+    finishDraw();
     return;
   }
   if (info.network_id !== RscNet.TESTNET.network_id || info.chain_id !== RscNet.TESTNET.chain_id) {
     stats.innerHTML = "";
     view.innerHTML = `<p class="error">El RPC no es la public testnet.</p>`;
-    drawing = false;
+    finishDraw();
     return;
   }
   network.textContent = info.network_id + " · chain " + info.chain_id + " · altura " + status.latest_height;
@@ -93,7 +98,7 @@ async function draw() {
     stat("Altura finalizada", finalLabel, finalHref),
   ].join("");
   if (pageKey === drawnKey) {
-    drawing = false;
+    finishDraw();
     return;
   }
   try {
@@ -111,7 +116,12 @@ async function draw() {
   } catch (error) {
     view.innerHTML = `<p class="error">${esc(error.message)}</p>`;
   }
+  finishDraw();
+}
+
+function finishDraw() {
   drawing = false;
+  if (redraw) draw();
 }
 
 function stat(label, value, href) {
@@ -142,21 +152,25 @@ async function drawHome(status) {
       </div>
     </section>
   `;
-  await Promise.all(heights.map(async (height) => {
-    try {
-      const block = await rpc("rsc_getBlockByHeight", { height });
-      const row = document.getElementById("block-" + height);
-      if (!row) return;
-      row.innerHTML = `
-        <strong>#${esc(block.height)}</strong>
-        <span>${esc(short(block.hash))}</span>
-        <span>${esc(when(block.timestamp))}</span>
-        <span>${esc((block.transactions || []).length)} tx</span>
-      `;
-    } catch (_) {
-      /* la fila de altura queda */
+  const blocks = await RscNet.batch(heights.map((height) => ({
+    method: "rsc_getBlockByHeight",
+    params: { height },
+  })));
+  heights.forEach((height, index) => {
+    const block = blocks[index];
+    const row = document.getElementById("block-" + height);
+    if (!row) return;
+    if (!block) {
+      row.innerHTML = `<strong>#${height}</strong><span>sin bloque</span><span></span><span></span>`;
+      return;
     }
-  }));
+    row.innerHTML = `
+      <strong>#${esc(block.height)}</strong>
+      <span>${esc(short(block.hash))}</span>
+      <span>${esc(when(block.timestamp))}</span>
+      <span>${esc((block.transactions || []).length)} tx</span>
+    `;
+  });
 }
 
 async function drawBlock(id) {

@@ -643,6 +643,32 @@ fn closed_policy_governor_creates_outsider_rejected_persists() {
 }
 
 #[test]
+fn open_collateral_pool_prices_one_rsk_as_one_usdt() {
+    let (_dir, runtime, _sk, account) = open_runtime();
+    let rsk = AssetId(Hash([0x11; 32]));
+    let usdt = AssetId(Hash([0x22; 32]));
+    runtime.register_asset(rsk, 18, "RSK").unwrap();
+    runtime.register_asset(usdt, 6, "USDT").unwrap();
+    let rsk_amount = Amount(1_000_000_000_000_000_000);
+    let usdt_amount = Amount(1_000_000);
+    runtime.credit_asset(account, rsk, rsk_amount).unwrap();
+    runtime.credit_asset(account, usdt, usdt_amount).unwrap();
+    let pool_id = runtime
+        .open_collateral_pool(account, rsk, usdt, rsk_amount, usdt_amount)
+        .unwrap();
+    let store = runtime.load_store().unwrap();
+    let pool = store.pools.get_pool(&pool_id).unwrap();
+    assert_eq!(pool.status, PoolStatus::Active);
+    let (reserve_rsk, reserve_usdt) = if pool.identity.asset_a == rsk {
+        (pool.reserves.reserve_a, pool.reserves.reserve_b)
+    } else {
+        (pool.reserves.reserve_b, pool.reserves.reserve_a)
+    };
+    let spot = crate::calculate_spot_price_normalized(reserve_rsk, reserve_usdt, 18, 6).unwrap();
+    assert_eq!(spot, crate::PRICE_SCALE);
+}
+
+#[test]
 fn native_asset_id_stable() {
     assert_eq!(native_asset_id(), native_asset_id());
     let mut ledger = AssetLedger::with_native();

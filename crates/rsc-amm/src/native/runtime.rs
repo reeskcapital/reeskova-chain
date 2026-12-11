@@ -1,5 +1,6 @@
 //! Ejecutor nativo AMM: valida tx, aplica instrucción, commit atómico.
 
+use crate::constants::DEFAULT_SWAP_FEE_BPS;
 use crate::events::AmmEvent;
 use crate::liquidity::{AddLiquidityParams, LiquidityEngine, RemoveLiquidityParams};
 use crate::native::bridge::{flush_accounting, hydrate_accounting, AssetsCatalog};
@@ -7,6 +8,7 @@ use crate::native::instruction::AmmInstruction;
 use crate::native::store::AmmStore;
 use crate::pool::GovernanceAuthority;
 use crate::swap::{ExactInputSwap, ExactOutputSwap, SwapEngine};
+use crate::types::{FeeBps, LpShares};
 use crate::AmmError;
 use rsc_assets::AssetLedger;
 use rsc_core::{AccountId, Amount, BlockHeight, Hash};
@@ -351,6 +353,73 @@ impl AmmRuntime {
     /// Carga el subestado AMM actual.
     pub fn load_store(&self) -> Result<AmmStore, NativeAmmError> {
         Ok(AmmStore::load(&self.db)?)
+    }
+
+    /// Crea el pool RSK/USDT, deposita el colateral y lo deja activo.
+    ///
+    /// Los montos son por activo, no por el orden canónico del par. `provider`
+    /// tiene que estar en la lista de governors: activar el pool exige autoridad.
+    pub fn open_collateral_pool(
+        &self,
+        provider: AccountId,
+        rsk: crate::types::AssetId,
+        usdt: crate::types::AssetId,
+        rsk_amount: Amount,
+        usdt_amount: Amount,
+    ) -> Result<crate::types::PoolId, NativeAmmError> {
+        let mut assets = AssetLedger::load(&self.db).map_err(|_| NativeAmmError::Storage)?;
+        let mut store = AmmStore::load(&self.db)?;
+        hydrate_accounting(&mut store.accounting, &assets);
+        let authority = governance_from(&store.governors);
+        let height = BlockHeight(0);
+        let fee = FeeBps::new(DEFAULT_SWAP_FEE_BPS)?;
+        let pool_id = {
+            let catalog = AssetsCatalog::new(&assets);
+            store.pools.create_pool(
+                &catalog,
+                &authority,
+                provider,
+                rsk,
+                usdt,
+                fee,
+                height,
+            )?
+        };
+        let asset_a = store.pools.get_pool(&pool_id)?.identity.asset_a;
+        let (max_amount_a, max_amount_b) = if asset_a == rsk {
+            (rsk_amount, usdt_amount)
+        } else {
+            (usdt_amount, rsk_amount)
+        };
+        {
+            let catalog = AssetsCatalog::new(&assets);
+            LiquidityEngine::add_liquidity(
+                &mut store.pools,
+                &mut store.accounting,
+                &catalog,
+                AddLiquidityParams {
+                    pool_id,
+                    provider,
+                    max_amount_a,
+                    max_amount_b,
+                    min_lp_shares: LpShares::ZERO,
+                    deadline: None,
+                    current_block: height,
+                    op_id: None,
+                },
+            )?;
+        }
+        store
+            .pools
+            .activate_pool(&authority, provider, pool_id, height)?;
+        flush_accounting(&store.accounting, &mut assets)?;
+        let mut batch = StorageBatch::new();
+        assets.stage(&mut batch);
+        store.stage(&mut batch);
+        self.db
+            .write(batch)
+            .map_err(|_| NativeAmmError::Storage)?;
+        Ok(pool_id)
     }
 }
 

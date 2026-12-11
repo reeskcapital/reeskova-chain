@@ -1,6 +1,6 @@
 {
   "endpoints": [
-    "https://rpc.reeskova-chain.xyz/rpc",
+    "http://137.184.37.72/rpc",
     "http://127.0.0.1:18545/rpc"
   ],
   "note": "Public testnet rsc-public chain 3. El segundo RPC es independiente. El cliente rechaza otra red."
