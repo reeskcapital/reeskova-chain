@@ -17,6 +17,7 @@ rsc-genesis = { path = "../../crates/rsc-genesis" }
 rsc-ledger = { path = "../../crates/rsc-ledger" }
 rsc-monetary = { path = "../../crates/rsc-monetary" }
 rsc-mempool = { path = "../../crates/rsc-mempool" }
+rsc-mobile-node = { path = "../mobile-node" }
 rsc-p2p = { path = "../../crates/rsc-p2p" }
 rsc-registry = { path = "../../crates/rsc-registry", default-features = false }
 rsc-rpc = { path = "../../crates/rsc-rpc" }

@@ -24,7 +24,7 @@ http://{$RSC_PUBLIC_HOST} {
 		}
 	}
 
-	handle /network /network/* {
+	handle /network* {
 		respond "not found" 404
 	}
 

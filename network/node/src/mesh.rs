@@ -1,7 +1,7 @@
 //! Despacho P2P del nodo. Usa la base que ya abrió `main`. No abre otra.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rsc_chain::{
     decode_block, encode_block, validate_block, Block, ChainStore, ChainValidationContext,
@@ -36,6 +36,7 @@ pub(crate) struct Mesh {
     genesis: Option<Genesis>,
     sync_peers: Vec<PeerId>,
     sync_from: Option<PeerId>,
+    social: Arc<super::social::SocialBook>,
 }
 
 impl Mesh {
@@ -44,6 +45,7 @@ impl Mesh {
         primary: Vec<String>,
         alternates: Vec<String>,
         genesis: Option<Genesis>,
+        social: Arc<super::social::SocialBook>,
     ) -> Self {
         let book_path = PathBuf::from(data_dir).join("peers.txt");
         let mut book = PeerBook::load(&book_path);
@@ -65,6 +67,7 @@ impl Mesh {
             genesis,
             sync_peers: Vec::new(),
             sync_from: None,
+            social,
         }
     }
 
@@ -225,6 +228,26 @@ impl Mesh {
         message_id: Vec<u8>,
     ) {
         match classify_ingress(topic, committee) {
+            Ingress::OfferTransaction if super::social::is_mailbox_frame(data) => {
+                let acceptance = if self.social.ingest_mailbox(data).is_ok() {
+                    GossipAcceptance::Accept
+                } else {
+                    GossipAcceptance::Reject
+                };
+                let _ = network.report_gossip_validation(message_id, acceptance);
+            }
+            Ingress::OfferTransaction if super::social::is_social_payload(data) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|elapsed| elapsed.as_secs())
+                    .unwrap_or(0);
+                let acceptance = if self.social.ingest_remote(data, now).is_ok() {
+                    GossipAcceptance::Accept
+                } else {
+                    GossipAcceptance::Reject
+                };
+                let _ = network.report_gossip_validation(message_id, acceptance);
+            }
             Ingress::OfferTransaction => match pool.insert(data.to_vec()) {
                 Ok(_) | Err(rsc_mempool::MempoolError::AlreadyKnown) => {
                     let _ = network.report_gossip_validation(message_id, GossipAcceptance::Accept);
@@ -379,7 +402,7 @@ impl Mesh {
             }
             ConsensusEvent::BlockFinalized(proof) => {
                 drop(body);
-                match finalize_held(pool, chain, self.held.clone(), &proof) {
+                match finalize_held(pool, chain, self.held.clone(), &proof, &self.social) {
                     Ok(hash) => {
                         eprintln!("finalizado {hash}");
                         self.held = None;
@@ -514,7 +537,7 @@ impl Mesh {
         drop(body);
         let progress = apply_linked_range(&payloads, expected, parent_hash, |block| {
             let mut body = chain.lock().map_err(|err| err.to_string())?;
-            import_block(&mut body, pool, block)
+            import_block(&mut body, pool, block, &self.social)
         });
         if progress.applied > 1 {
             eprintln!("lote sincronizado {}", progress.applied);
@@ -622,6 +645,7 @@ fn finalize_held(
     chain: &Mutex<ChainBody>,
     held: Option<Block>,
     proof: &FinalityProof,
+    social: &super::social::SocialBook,
 ) -> Result<String, String> {
     let Some(block) = held else {
         return Err("falta el bloque retenido".into());
@@ -644,7 +668,7 @@ fn finalize_held(
         .get_canonical_tip()
         .map_err(|err| err.to_string())?;
     if tip != Some(hash) {
-        import_block(&mut body, pool, &block)?;
+        import_block(&mut body, pool, &block, social)?;
     }
     store_finality(&body.store, proof)?;
     if let Some(engine) = body.consensus.as_mut() {
@@ -657,7 +681,12 @@ fn finalize_held(
     Ok(rsc_rpc::encode_hex(&hash.0 .0))
 }
 
-fn import_block(body: &mut ChainBody, pool: &Mempool, block: &Block) -> Result<(), String> {
+fn import_block(
+    body: &mut ChainBody,
+    pool: &Mempool,
+    block: &Block,
+    social: &super::social::SocialBook,
+) -> Result<(), String> {
     let hash = block.block_hash().map_err(|err| err.to_string())?;
     if body
         .store
@@ -670,7 +699,12 @@ fn import_block(body: &mut ChainBody, pool: &Mempool, block: &Block) -> Result<(
     let ctx = validation_context(body, block)?;
     validate_block(block, &ctx).map_err(|err| err.to_string())?;
     let mut ids = Vec::new();
-    if block.transactions.is_empty() {
+    let ledger_only: Vec<_> = block
+        .transactions
+        .iter()
+        .filter(|raw| !rsc_ledger::is_social_envelope(&raw.0))
+        .collect();
+    if ledger_only.is_empty() {
         let root = body.state.state_root().map_err(|err| err.to_string())?;
         if block.header.state_root != Hash(*root.as_bytes()) {
             return Err("state root distinto".into());
@@ -691,7 +725,7 @@ fn import_block(body: &mut ChainBody, pool: &Mempool, block: &Block) -> Result<(
             .unwrap_or(0);
         let mut transition = StateTransition::new(root, version);
         let mut plans = Vec::new();
-        for raw in &block.transactions {
+        for raw in &ledger_only {
             let transaction =
                 Transaction::from_canonical_bytes(&raw.0).map_err(|err| err.to_string())?;
             let rsc_ledger::TransactionPayload::Transfer { recipient, amount } =
@@ -715,7 +749,7 @@ fn import_block(body: &mut ChainBody, pool: &Mempool, block: &Block) -> Result<(
         }
         let next = version.checked_add(1).ok_or("versión de estado agotada")?;
         let mut ledger = rebuild_ledger(&body.store)?;
-        for raw in &block.transactions {
+        for raw in &ledger_only {
             let transaction =
                 Transaction::from_canonical_bytes(&raw.0).map_err(|err| err.to_string())?;
             ledger
@@ -763,6 +797,17 @@ fn import_block(body: &mut ChainBody, pool: &Mempool, block: &Block) -> Result<(
     {
         return Err("tip distinto".into());
     }
+    let block_hash = rsc_rpc::encode_hex(&hash.0 .0);
+    for raw in &block.transactions {
+        if rsc_ledger::is_social_envelope(&raw.0) {
+            let _ = social.ingest_included(
+                &raw.0,
+                &block_hash,
+                block.header.height.0,
+                block.header.timestamp.0,
+            );
+        }
+    }
     Ok(())
 }
 
@@ -786,11 +831,23 @@ mod tests {
         let alternate_id = rsc_p2p::PeerId::random();
         let primary = format!("/ip4/203.0.113.10/tcp/9000/p2p/{primary_id}");
         let alternate = format!("/ip4/203.0.113.20/tcp/9000/p2p/{alternate_id}");
-        let mesh = Mesh::open(path, vec![primary.clone()], vec![alternate.clone()], None);
+        let mesh = Mesh::open(
+            path,
+            vec![primary.clone()],
+            vec![alternate.clone()],
+            None,
+            std::sync::Arc::new(super::super::social::SocialBook::memory()),
+        );
         assert!(mesh.dial_targets().iter().any(|addr| addr == &primary));
         assert!(mesh.dial_targets().iter().any(|addr| addr == &alternate));
         drop(mesh);
-        let again = Mesh::open(path, Vec::new(), Vec::new(), None);
+        let again = Mesh::open(
+            path,
+            Vec::new(),
+            Vec::new(),
+            None,
+            std::sync::Arc::new(super::super::social::SocialBook::memory()),
+        );
         let targets = again.dial_targets();
         assert!(targets.iter().any(|addr| addr == &primary), "{targets:?}");
         assert!(targets.iter().any(|addr| addr == &alternate), "{targets:?}");

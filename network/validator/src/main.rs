@@ -841,6 +841,9 @@ fn rebuild_ledger(store: &RocksDbChainStore) -> Result<Ledger, String> {
     let mut ledger = Ledger::new();
     for block in &blocks {
         for raw in &block.transactions {
+            if rsc_ledger::is_social_envelope(&raw.0) {
+                continue;
+            }
             let transaction =
                 Transaction::from_canonical_bytes(&raw.0).map_err(|err| err.to_string())?;
             ledger

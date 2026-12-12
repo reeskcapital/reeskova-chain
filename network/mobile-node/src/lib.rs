@@ -285,6 +285,38 @@ impl MobileNodes {
         Ok(nodes)
     }
 
+    /// Abre el `mobile-state.json` que escribe el botón minar.
+    pub fn load_from_str(api: impl Into<String>, text: &str) -> Result<Self, MobileNodeError> {
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|_| MobileNodeError::InvalidState)?;
+        let sealed = value
+            .get("sealed")
+            .and_then(|item| item.as_array())
+            .ok_or(MobileNodeError::InvalidState)?
+            .iter()
+            .map(|node| {
+                let miners = json_strings(node.get("miners"))?;
+                let index = node
+                    .get("index")
+                    .and_then(|item| item.as_u64())
+                    .ok_or(MobileNodeError::InvalidState)?;
+                Ok(StoredNode {
+                    index: u32::try_from(index).map_err(|_| MobileNodeError::InvalidState)?,
+                    miners,
+                })
+            })
+            .collect::<Result<Vec<_>, MobileNodeError>>()?;
+        Self::load(
+            api,
+            StoredNodes {
+                sealed,
+                committed: json_strings(value.get("committed"))?,
+                pending: json_strings(value.get("pending"))?,
+                started: json_started(value.get("started")),
+            },
+        )
+    }
+
     /// Capacidad comparable con nodos comunitarios (asientos y peso).
     pub fn tier_capacity(&self) -> TierCapacity {
         let state = self.state();
@@ -358,6 +390,32 @@ impl MobileNodes {
             state: self.state(),
         }
     }
+}
+
+fn json_strings(value: Option<&serde_json::Value>) -> Result<Vec<String>, MobileNodeError> {
+    value
+        .and_then(|item| item.as_array())
+        .ok_or(MobileNodeError::InvalidState)?
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_string)
+                .ok_or(MobileNodeError::InvalidState)
+        })
+        .collect()
+}
+
+fn json_started(value: Option<&serde_json::Value>) -> BTreeMap<String, u64> {
+    let mut started = BTreeMap::new();
+    let Some(object) = value.and_then(|item| item.as_object()) else {
+        return started;
+    };
+    for (miner, stamp) in object {
+        if let Some(stamp) = stamp.as_u64() {
+            started.insert(miner.clone(), stamp);
+        }
+    }
+    started
 }
 
 fn user_id(user: &str) -> Result<String, MobileNodeError> {
@@ -588,5 +646,13 @@ mod tests {
         assert_eq!(pool.reward_units("rsc-one", 1_000 + 120), quarter_reward(3));
         pool.stop("rsc-one").unwrap();
         assert_eq!(pool.reward_units("rsc-one", 1_000 + 120), 0);
+    }
+
+    #[test]
+    fn a_saved_mobile_state_reopens_the_same_reward() {
+        let text = r#"{"sealed":[],"committed":[],"pending":["rsc-one"],"started":{"rsc-one":1000}}"#;
+        let pool = MobileNodes::load_from_str(API, text).unwrap();
+        assert_eq!(pool.reward_units("rsc-one", 1000), MOBILE_NODE_PER_MINUTE / 4);
+        assert!(MobileNodes::load_from_str(API, "{").is_err());
     }
 }

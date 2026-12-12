@@ -59,7 +59,7 @@ fi
 
 rsc-gateway >> /data/logs/gateway.log 2>&1 &
 pid_gateway=$!
-rsc-node \
+RSC_MOBILE_STATE=/data/mobile-state.json rsc-node \
     --data-dir /data/chain \
     --network-id rsc-public \
     --chain-id 3 \

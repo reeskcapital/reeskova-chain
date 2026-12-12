@@ -25,6 +25,17 @@ const PAYLOAD_AMM: u8 = 0x03;
 /// Tamaño máximo del cuerpo opaco de una instrucción AMM (bytes canónicos).
 pub const AMM_INSTRUCTION_MAX_LEN: usize = 512;
 
+/// Prefijo de un sobre social dentro de un bloque.
+///
+/// No es una [`Transaction`]. El libro monetario lo salta. El texto de un chat
+/// no va aquí: el sobre trae firma, clave pública y el mensaje de ancla.
+pub const SOCIAL_ENVELOPE_PREFIX: &[u8] = b"RSC/SOCIAL/ENVELOPE/V1\n";
+
+/// El bloque puede mezclar transacciones de ledger y sobres sociales.
+pub fn is_social_envelope(raw: &[u8]) -> bool {
+    raw.starts_with(SOCIAL_ENVELOPE_PREFIX)
+}
+
 /// Carga útil de una transacción v1.
 ///
 /// Alta de cuenta, transferencia nativa e instrucción AMM opaca. El ledger no

@@ -36,6 +36,7 @@ use rsc_p2p::{
 use rsc_rpc::{
     decode_hex, encode_hex, merge_rpc_endpoints, normalize_rpc_url, AmmService, ChainService,
     ConsensusService, NodeService, RpcAccount, RpcAddLiquidityQuote, RpcAsset, RpcAssetBalance,
+    SocialService,
     RpcBalance, RpcBlock, RpcConfig, RpcContext, RpcEndpoint, RpcFinality, RpcLpPosition,
     RpcNodeInfo, RpcNodeLink, RpcPool, RpcServer, RpcStatus, RpcSubmitResult, RpcSwapQuote,
     RpcTransaction, RpcValidator, ServiceError, ServiceFut, StateService, TransactionService,
@@ -48,6 +49,7 @@ use rsc_storage::{ColumnFamily, DatabaseConfig, RscDatabase, StorageBatch, Stora
 
 mod mesh;
 mod names;
+mod social;
 
 /// Tope de valor que `DatabaseConfig` exige para abrir. No entra en la identidad.
 const MAX_VALUE_SIZE: usize = 8 * 1024 * 1024;
@@ -717,6 +719,16 @@ fn commit_ready(
     pool: &Mempool,
     proposer: AccountId,
 ) -> Result<(), String> {
+    commit_ready_with(state, store, pool, proposer, &[])
+}
+
+fn commit_ready_with(
+    state: &State,
+    store: &RocksDbChainStore,
+    pool: &Mempool,
+    proposer: AccountId,
+    social_wires: &[Vec<u8>],
+) -> Result<(), String> {
     let Some(pending) = pool.ready_transactions(1).into_iter().next() else {
         return Ok(());
     };
@@ -773,6 +785,10 @@ fn commit_ready(
     {
         return Err("transición distinta".into());
     }
+    let mut transactions = vec![RawTransaction(pending.raw_transaction.clone())];
+    for wire in social_wires {
+        transactions.push(RawTransaction(wire.clone()));
+    }
     let mut block = Block {
         header: BlockHeader {
             version: parent.header.version,
@@ -788,7 +804,7 @@ fn commit_ready(
             state_root: Hash(*commitment.new_root().as_bytes()),
             proposer,
         },
-        transactions: vec![RawTransaction(pending.raw_transaction.clone())],
+        transactions,
     };
     block.header.transactions_root = block.compute_transaction_root();
     let encoded = encode_block(&block).map_err(|err| err.to_string())?;
@@ -1480,6 +1496,168 @@ fn settle_security(
     Ok(())
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct MinerPaid {
+    started: u64,
+    paid: String,
+}
+
+/// Suma al saldo lo que el móvil ya muestra como recompensa y todavía no se abonó.
+///
+/// Solo lo hace el productor del droplet. Cada cuarto cobra la diferencia desde
+/// la última vez, en la misma cuenta `rsc…` que firmó al minar.
+fn credit_mobile_rewards(
+    state: &State,
+    store: &RocksDbChainStore,
+    data_dir: &str,
+) -> Result<(), String> {
+    let path = mobile_state_path(data_dir);
+    if !path.exists() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|err| err.to_string())?;
+    let nodes = rsc_mobile_node::MobileNodes::load_from_str("http://127.0.0.1:8545/rpc", &text)
+        .map_err(|err| err.to_string())?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    let started = nodes.export().started;
+    let mut paid = read_mobile_paid(data_dir);
+    let mut payouts = Vec::new();
+    for (miner, session) in &started {
+        let earned = nodes.reward_units(miner, now);
+        if earned == 0 {
+            continue;
+        }
+        let already = paid
+            .get(miner)
+            .filter(|row| row.started == *session)
+            .and_then(|row| row.paid.parse::<u128>().ok())
+            .unwrap_or(0);
+        let delta = earned.saturating_sub(already);
+        if delta == 0 {
+            continue;
+        }
+        let Some(account) = miner_account(miner) else {
+            continue;
+        };
+        if state
+            .get_account(&account)
+            .map_err(|err| err.to_string())?
+            .is_none()
+        {
+            continue;
+        }
+        payouts.push((account, delta));
+        paid.insert(
+            miner.clone(),
+            MinerPaid {
+                started: *session,
+                paid: earned.to_string(),
+            },
+        );
+    }
+    if payouts.is_empty() {
+        return Ok(());
+    }
+    let mint = payouts
+        .iter()
+        .try_fold(0u128, |sum, (_, amount)| sum.checked_add(*amount))
+        .ok_or("recompensa móvil desborda")?;
+    apply_mobile_payout(state, store, mint, payouts)?;
+    write_mobile_paid(data_dir, &paid)
+}
+
+fn mobile_state_path(data_dir: &str) -> PathBuf {
+    if let Ok(path) = std::env::var("RSC_MOBILE_STATE") {
+        if !path.is_empty() {
+            return PathBuf::from(path);
+        }
+    }
+    PathBuf::from(data_dir).join("../mobile-state.json")
+}
+
+fn mobile_paid_path(data_dir: &str) -> PathBuf {
+    PathBuf::from(data_dir).join("mobile-paid.json")
+}
+
+fn read_mobile_paid(data_dir: &str) -> std::collections::BTreeMap<String, MinerPaid> {
+    let Ok(text) = std::fs::read_to_string(mobile_paid_path(data_dir)) else {
+        return std::collections::BTreeMap::new();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn write_mobile_paid(
+    data_dir: &str,
+    paid: &std::collections::BTreeMap<String, MinerPaid>,
+) -> Result<(), String> {
+    let path = mobile_paid_path(data_dir);
+    let text = serde_json::to_string(paid).map_err(|err| err.to_string())?;
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, text).map_err(|err| err.to_string())?;
+    match std::fs::rename(&temporary, &path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = std::fs::remove_file(&path);
+            std::fs::rename(&temporary, &path).map_err(|_| err.to_string())
+        }
+    }
+}
+
+fn miner_account(address: &str) -> Option<rsc_state::AccountId> {
+    let hex = address.strip_prefix("rsc")?;
+    if hex.len() != 64 || !hex.chars().all(|char| char.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    rsc_state::AccountId::from_bytes(&bytes).ok()
+}
+
+fn apply_mobile_payout(
+    state: &State,
+    store: &RocksDbChainStore,
+    mint: u128,
+    payouts: Vec<(rsc_state::AccountId, u128)>,
+) -> Result<(), String> {
+    let fee_pool = derive_account_id(&protocol_fee_pool_key_id());
+    let vault_key = security_vault_key_id();
+    let vault = derive_account_id(&vault_key);
+    let root = state.state_root().map_err(|err| err.to_string())?;
+    let version = state.version().map_err(|err| err.to_string())?;
+    let mut transition = StateTransition::new(root, version);
+    if state
+        .get_account(&vault)
+        .map_err(|err| err.to_string())?
+        .is_none()
+    {
+        transition.push(StateOperation::CreateAccount {
+            owner_key_id: vault_key,
+        });
+    }
+    transition.push(StateOperation::PaySecurity {
+        fee_pool,
+        fee_debit: 0,
+        vault,
+        vault_debit: 0,
+        mint,
+        payouts,
+    });
+    let next = version.checked_add(1).ok_or("versión de estado agotada")?;
+    let mut batch = StorageBatch::new();
+    state
+        .stage_transition(&mut batch, &transition, next)
+        .map_err(|err| err.to_string())?;
+    store
+        .database()
+        .write(batch)
+        .map_err(|err| err.to_string())
+}
+
 /// Sella un bloque en las pruebas de laboratorio. El binario público no lo llama.
 #[cfg(test)]
 fn produce_block(
@@ -1553,17 +1731,28 @@ fn seal_pending(
     pool: &Mempool,
     proposer: AccountId,
 ) -> Result<(), String> {
+    seal_pending_with(state, store, pool, proposer, &[])
+}
+
+fn seal_pending_with(
+    state: &State,
+    store: &RocksDbChainStore,
+    pool: &Mempool,
+    proposer: AccountId,
+    social_wires: &[Vec<u8>],
+) -> Result<(), String> {
     if pool.ready_transactions(1).is_empty() {
-        seal_empty(state, store, proposer)
+        seal_empty_with(state, store, proposer, social_wires)
     } else {
-        commit_ready(state, store, pool, proposer)
+        commit_ready_with(state, store, pool, proposer, social_wires)
     }
 }
 
-fn seal_empty(
+fn seal_empty_with(
     state: &State,
     store: &RocksDbChainStore,
     proposer: AccountId,
+    social_wires: &[Vec<u8>],
 ) -> Result<(), String> {
     let root = state.state_root().map_err(|err| err.to_string())?;
     let version = state.version().map_err(|err| err.to_string())?;
@@ -1576,6 +1765,10 @@ fn seal_empty(
         .get_block(&tip)
         .map_err(|err| err.to_string())?
         .ok_or("bloque ausente")?;
+    let mut transactions = Vec::new();
+    for wire in social_wires {
+        transactions.push(RawTransaction(wire.clone()));
+    }
     let mut block = Block {
         header: BlockHeader {
             version: parent.header.version,
@@ -1591,7 +1784,7 @@ fn seal_empty(
             state_root: Hash(*root.as_bytes()),
             proposer,
         },
-        transactions: Vec::new(),
+        transactions,
     };
     block.header.transactions_root = block.compute_transaction_root();
     let encoded = encode_block(&block).map_err(|err| err.to_string())?;
@@ -1801,12 +1994,43 @@ fn certify_producer_tip(
 
 /// Sella un bloque y liquida el día. Hace falta la wallet de `operator.json`.
 /// El proposer del bloque es la clave de `validator.key`, que también firma la finalidad.
+fn seal_social(
+    state: &State,
+    store: &RocksDbChainStore,
+    pool: &Mempool,
+    proposer: AccountId,
+    social: &social::SocialBook,
+) -> Result<(), String> {
+    let queued = social.queued_wires();
+    seal_pending_with(state, store, pool, proposer, &queued)?;
+    if queued.is_empty() {
+        return Ok(());
+    }
+    let tip = store
+        .get_canonical_tip()
+        .map_err(|err| err.to_string())?
+        .ok_or("falta tip")?;
+    let block = store
+        .get_block(&tip)
+        .map_err(|err| err.to_string())?
+        .ok_or("bloque ausente")?;
+    let included: Vec<Vec<u8>> = queued
+        .into_iter()
+        .filter(|wire| block.transactions.iter().any(|raw| raw.0 == *wire))
+        .collect();
+    if !included.is_empty() {
+        social.mark_anchored(&included, &encode_hex(&tip.0 .0), block.header.height.0);
+    }
+    Ok(())
+}
+
 fn extend_linked_chain(
     state: &State,
     store: &RocksDbChainStore,
     pool: &Mempool,
     wallets: &Mutex<VecDeque<WalletOpening>>,
     data_dir: &str,
+    social: &social::SocialBook,
 ) -> Result<(), String> {
     let Some(seat) = operator_seat(data_dir)? else {
         return Ok(());
@@ -1830,12 +2054,12 @@ fn extend_linked_chain(
             }
             Err(err) if err.contains("account already exists") => {
                 wallets.lock().map_err(|err| err.to_string())?.pop_front();
-                seal_pending(state, store, pool, proposer)?;
+                seal_social(state, store, pool, proposer, social)?;
             }
             Err(err) => return Err(err),
         }
     } else {
-        seal_pending(state, store, pool, proposer)?;
+        seal_social(state, store, pool, proposer, social)?;
     }
     let engine = settlement_engine(store)?;
     let tip = store
@@ -2254,6 +2478,7 @@ struct NodeRpc {
     committee: bool,
     operator_path: PathBuf,
     operator: Mutex<Option<rsc_wallet::operator::OperatorProof>>,
+    social: Arc<social::SocialBook>,
 }
 
 #[cfg(test)]
@@ -2264,6 +2489,8 @@ fn rpc_context(
     consensus: ConsensusEngine,
     pool: Arc<Mempool>,
 ) -> RpcContext {
+    let social = Arc::new(social::SocialBook::open(&config.data_dir));
+    replay_social(&social, &store);
     shared_chain(
         config,
         state,
@@ -2273,6 +2500,7 @@ fn rpc_context(
         Arc::new(Mutex::new(None)),
         true,
         None,
+        social,
     )
     .0
 }
@@ -2286,6 +2514,7 @@ fn shared_chain(
     outbound: Arc<Mutex<Option<NetworkHandle>>>,
     committee: bool,
     operator: Option<rsc_wallet::operator::OperatorProof>,
+    social: Arc<social::SocialBook>,
 ) -> (
     RpcContext,
     Arc<Mutex<ChainBody>>,
@@ -2322,6 +2551,7 @@ fn shared_chain(
         committee,
         operator_path: operator_path(&config.data_dir),
         operator: Mutex::new(operator),
+        social: Arc::clone(&social),
     });
     let context = RpcContext::new(
         Arc::clone(&node) as Arc<dyn NodeService>,
@@ -2330,7 +2560,8 @@ fn shared_chain(
         Arc::clone(&node) as Arc<dyn StateService>,
         Arc::clone(&node) as Arc<dyn ConsensusService>,
     )
-    .with_amm(Arc::clone(&node) as Arc<dyn AmmService>);
+    .with_amm(Arc::clone(&node) as Arc<dyn AmmService>)
+    .with_social(Arc::clone(&node) as Arc<dyn SocialService>);
     #[cfg(feature = "amm-admin-rpc")]
     let context = match &config.amm_admin_token {
         Some(token) => context.with_amm_admin_token(token.clone()),
@@ -2821,11 +3052,14 @@ fn serve_rpc(
     pool: Arc<Mempool>,
 ) -> Result<(), String> {
     let genesis = load_optional_genesis(config);
+    let social = Arc::new(social::SocialBook::open(&config.data_dir));
+    replay_social(&social, &store);
     let mut mesh = mesh::Mesh::open(
         &config.data_dir,
         known_peer_addrs(config),
         alternate_peers(),
         genesis,
+        Arc::clone(&social),
     );
     let mut p2p = p2p_config(config)?;
     let ordered = bootstrap_peers_from(&mesh.dial_targets())?;
@@ -2872,6 +3106,7 @@ fn serve_rpc(
         Arc::clone(&outbound),
         committee,
         operator,
+        Arc::clone(&social),
     );
     if let Some(opening) = first_opening {
         if let Ok(mut queue) = wallets.lock() {
@@ -2990,6 +3225,13 @@ fn serve_rpc(
                             handle.set_progress(&genesis_hash, height, finalized);
                         }
                         let _ = refresh_security_roster(&body.store, &data_dir);
+                        if produce {
+                            if let Err(err) =
+                                credit_mobile_rewards(&body.state, &body.store, &data_dir)
+                            {
+                                eprintln!("recompensa móvil: {err}");
+                            }
+                        }
                         if produce
                             || (keep_network
                                 && keeper_should_seal(&body.store, &data_dir, started.elapsed()))
@@ -3000,6 +3242,7 @@ fn serve_rpc(
                                 &pool,
                                 &wallets,
                                 &data_dir,
+                                &social,
                             ) {
                                 eprintln!("sello: {err}");
                             }
@@ -3064,6 +3307,11 @@ fn rpc_block(block: &Block) -> Result<RpcBlock, ServiceError> {
     let hash = block.block_hash().map_err(|_| ServiceError::Internal)?;
     let mut transactions = Vec::with_capacity(block.transactions.len());
     for raw in &block.transactions {
+        if rsc_ledger::is_social_envelope(&raw.0) {
+            let id = social::envelope_id(&raw.0).ok_or(ServiceError::Internal)?;
+            transactions.push(id);
+            continue;
+        }
         let transaction =
             Transaction::from_canonical_bytes(&raw.0).map_err(|_| ServiceError::Internal)?;
         transactions.push(encode_hex(transaction.id().0.as_bytes()));
@@ -3758,18 +4006,168 @@ impl ChainService for NodeRpc {
 
 impl TransactionService for NodeRpc {
     fn submit_signed(&self, signed_tx: &[u8]) -> ServiceFut<'_, RpcSubmitResult> {
+        if social::is_social_payload(signed_tx) {
+            return match self.social.apply_local(signed_tx, unix_now()) {
+                Ok(hash) => {
+                    if let Some(wire) = self.social.wire_of(&hash) {
+                        self.publish_gossip(wire);
+                    }
+                    ready(RpcSubmitResult {
+                        transaction_hash: hash,
+                    })
+                }
+                Err(err) => failed(map_social(err)),
+            };
+        }
         match self.pool.insert(signed_tx.to_vec()) {
             Ok(hash) => {
-                if let Ok(slot) = self.outbound.lock() {
-                    if let Some(handle) = slot.as_ref() {
-                        let _ = handle.publish(GossipTopic::Transactions, signed_tx.to_vec());
-                    }
-                }
+                self.publish_gossip(signed_tx.to_vec());
                 ready(RpcSubmitResult {
                     transaction_hash: encode_hex(&hash.0 .0),
                 })
             }
             Err(_) => failed(ServiceError::InvalidTransaction),
+        }
+    }
+}
+
+impl SocialService for NodeRpc {
+    fn social_profile(&self, account: &str) -> ServiceFut<'_, serde_json::Value> {
+        match self.social.profile(account) {
+            Ok(value) => ready(value),
+            Err(err) => failed(map_social(err)),
+        }
+    }
+
+    fn social_profile_by_handle(&self, handle: &str) -> ServiceFut<'_, serde_json::Value> {
+        match self.social.profile_by_handle(handle) {
+            Ok(value) => ready(value),
+            Err(err) => failed(map_social(err)),
+        }
+    }
+
+    fn social_feed(
+        &self,
+        account: &str,
+        tab: &str,
+        after: Option<String>,
+    ) -> ServiceFut<'_, serde_json::Value> {
+        match self.social.feed(account, tab, after.as_deref()) {
+            Ok(value) => ready(value),
+            Err(err) => failed(map_social(err)),
+        }
+    }
+
+    fn social_post(&self, post_hash: &str) -> ServiceFut<'_, serde_json::Value> {
+        match self.social.post(post_hash) {
+            Ok(value) => ready(value),
+            Err(err) => failed(map_social(err)),
+        }
+    }
+
+    fn social_follows(&self, account: &str) -> ServiceFut<'_, serde_json::Value> {
+        match self.social.follows(account) {
+            Ok(value) => ready(value),
+            Err(err) => failed(map_social(err)),
+        }
+    }
+
+    fn social_profile_posts(
+        &self,
+        account: &str,
+        viewer: &str,
+        after: Option<String>,
+    ) -> ServiceFut<'_, serde_json::Value> {
+        match self.social.profile_posts(account, viewer, after.as_deref()) {
+            Ok(value) => ready(value),
+            Err(err) => failed(map_social(err)),
+        }
+    }
+
+    fn social_stories(&self, account: &str) -> ServiceFut<'_, serde_json::Value> {
+        match self.social.stories(account, unix_now()) {
+            Ok(value) => ready(value),
+            Err(err) => failed(map_social(err)),
+        }
+    }
+
+    fn social_followers(
+        &self,
+        account: &str,
+        after: Option<String>,
+    ) -> ServiceFut<'_, serde_json::Value> {
+        match self.social.followers(account, after.as_deref()) {
+            Ok(value) => ready(value),
+            Err(err) => failed(map_social(err)),
+        }
+    }
+
+    fn social_notices(
+        &self,
+        account: &str,
+        after: Option<String>,
+    ) -> ServiceFut<'_, serde_json::Value> {
+        match self.social.notices(account, after.as_deref()) {
+            Ok(value) => ready(value),
+            Err(err) => failed(map_social(err)),
+        }
+    }
+
+    fn social_mailbox(
+        &self,
+        account: &str,
+        after: Option<String>,
+    ) -> ServiceFut<'_, serde_json::Value> {
+        match self.social.mailbox(account, after.as_deref()) {
+            Ok(value) => ready(value),
+            Err(err) => failed(map_social(err)),
+        }
+    }
+
+    fn social_put_mail(
+        &self,
+        signed_transaction: &str,
+        ciphertext: &str,
+    ) -> ServiceFut<'_, serde_json::Value> {
+        let raw = match decode_hex(signed_transaction) {
+            Ok(raw) => raw,
+            Err(_) => return failed(ServiceError::InvalidState),
+        };
+        match self.social.put_mail(&raw, ciphertext, unix_now()) {
+            Ok(hash) => {
+                if let Some(wire) = self.social.wire_of(&hash) {
+                    self.publish_gossip(wire);
+                }
+                if let Some(frame) = self.social.mailbox_frame(&hash) {
+                    self.publish_gossip(frame);
+                }
+                ready(serde_json::json!({
+                    "transaction_hash": hash,
+                    "mail_hash": hash
+                }))
+            }
+            Err(err) => failed(map_social(err)),
+        }
+    }
+
+    fn social_put_media(&self, data: &str) -> ServiceFut<'_, serde_json::Value> {
+        let bytes = match social_b64(data) {
+            Ok(bytes) => bytes,
+            Err(err) => return failed(err),
+        };
+        match self.social.put_media(&bytes) {
+            Ok(hash) => ready(serde_json::json!({ "hash": hash })),
+            Err(err) => failed(map_social(err)),
+        }
+    }
+
+    fn social_get_media(&self, hash: &str) -> ServiceFut<'_, serde_json::Value> {
+        match self.social.get_media(hash) {
+            Ok(bytes) => ready(serde_json::json!({
+                "hash": hash,
+                "data": social::encode_b64(&bytes)
+            })),
+            Err(err) => failed(map_social(err)),
         }
     }
 }
@@ -3937,6 +4335,14 @@ impl ConsensusService for NodeRpc {
 }
 
 impl NodeRpc {
+    fn publish_gossip(&self, bytes: Vec<u8>) {
+        if let Ok(slot) = self.outbound.lock() {
+            if let Some(handle) = slot.as_ref() {
+                let _ = handle.publish(GossipTopic::Transactions, bytes);
+            }
+        }
+    }
+
     fn read_account(&self, account: &str) -> Result<(u128, u64), ServiceError> {
         let bytes = decode_hex(account).map_err(|_| ServiceError::InvalidState)?;
         let raw = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| ServiceError::InvalidState)?;
@@ -3960,6 +4366,20 @@ impl NodeRpc {
         for block in &blocks {
             let block_hash = block.block_hash().map_err(|_| ServiceError::Internal)?;
             for raw in &block.transactions {
+                if rsc_ledger::is_social_envelope(&raw.0) {
+                    if social::envelope_id(&raw.0).as_deref() == Some(tx_hash) {
+                        return Ok(RpcTransaction {
+                            hash: tx_hash.to_string(),
+                            raw: encode_hex(&raw.0),
+                            status: "included".into(),
+                            block_height: Some(block.header.height.0),
+                            block_hash: Some(hash_hex(&block_hash)),
+                            index: Some(index),
+                        });
+                    }
+                    index = index.checked_add(1).ok_or(ServiceError::Internal)?;
+                    continue;
+                }
                 let transaction = Transaction::from_canonical_bytes(&raw.0)
                     .map_err(|_| ServiceError::Internal)?;
                 let id = encode_hex(transaction.id().0.as_bytes());
@@ -3980,11 +4400,58 @@ impl NodeRpc {
     }
 }
 
+fn replay_social(book: &social::SocialBook, store: &RocksDbChainStore) {
+    let mut height = 0u64;
+    loop {
+        let Ok(Some(hash)) = store.get_block_by_height(BlockHeight(height)) else {
+            break;
+        };
+        let Ok(Some(block)) = store.get_block(&hash) else {
+            break;
+        };
+        let block_hash = encode_hex(&hash.0 .0);
+        for raw in &block.transactions {
+            if rsc_ledger::is_social_envelope(&raw.0) {
+                let _ = book.ingest_included(
+                    &raw.0,
+                    &block_hash,
+                    block.header.height.0,
+                    block.header.timestamp.0,
+                );
+            }
+        }
+        height = height.saturating_add(1);
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+fn map_social(err: social::SocialError) -> ServiceError {
+    match err {
+        social::SocialError::NotFound => ServiceError::NotFound,
+        social::SocialError::Rejected => ServiceError::InvalidTransaction,
+        social::SocialError::Invalid => ServiceError::InvalidState,
+        social::SocialError::Internal => ServiceError::Internal,
+    }
+}
+
+fn social_b64(data: &str) -> Result<Vec<u8>, ServiceError> {
+    social::bytes_from_b64(data).map_err(map_social)
+}
+
 fn rebuild_ledger(store: &RocksDbChainStore) -> Result<Ledger, String> {
     let blocks = canonical_blocks(store)?;
     let mut ledger = Ledger::new();
     for block in &blocks {
         for raw in &block.transactions {
+            if rsc_ledger::is_social_envelope(&raw.0) {
+                continue;
+            }
             let transaction =
                 Transaction::from_canonical_bytes(&raw.0).map_err(|err| err.to_string())?;
             ledger
@@ -6982,6 +7449,7 @@ mod tests {
             Arc::new(std::sync::Mutex::new(None)),
             true,
             None,
+            std::sync::Arc::new(super::social::SocialBook::memory()),
         );
         let created = wait(rsc_rpc::methods::dispatch(
             &ctx,
@@ -7443,7 +7911,13 @@ mod tests {
             store,
             consensus: Some(engine),
         });
-        let mut mesh = super::mesh::Mesh::open(path, Vec::new(), Vec::new(), Some(genesis));
+        let mut mesh = super::mesh::Mesh::open(
+            path,
+            Vec::new(),
+            Vec::new(),
+            Some(genesis),
+            std::sync::Arc::new(super::social::SocialBook::memory()),
+        );
         assert_eq!(tip_height(&chain.lock().unwrap().store), 0);
         wait(async move {
             let mut network = super::start_p2p(super::p2p_config(&config).unwrap())

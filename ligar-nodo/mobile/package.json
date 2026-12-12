@@ -1,0 +1,8 @@
+{
+  "name": "rsc-nodo-red-mobile",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test keeper.test.mjs"
+  }
+}

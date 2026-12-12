@@ -19,6 +19,6 @@ pub mod transaction;
 
 pub use ledger::{Ledger, LedgerEntry, LedgerError, LedgerRoot};
 pub use transaction::{
-    Transaction, TransactionError, TransactionId, TransactionPayload, AMM_INSTRUCTION_MAX_LEN,
-    TRANSACTION_VERSION_V1,
+    is_social_envelope, Transaction, TransactionError, TransactionId, TransactionPayload,
+    AMM_INSTRUCTION_MAX_LEN, SOCIAL_ENVELOPE_PREFIX, TRANSACTION_VERSION_V1,
 };

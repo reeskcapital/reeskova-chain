@@ -67,6 +67,19 @@ pub async fn dispatch_with_meta(
         "rsc_createNamedWallet" => rsc_create_named_wallet(ctx, params).await,
         "rsc_openWallet" => rsc_open_wallet(ctx, params).await,
         "rsc_lookupName" => rsc_lookup_name(ctx, params).await,
+        "rsc_getSocialProfile" => rsc_get_social_profile(ctx, params).await,
+        "rsc_getSocialProfileByHandle" => rsc_get_social_profile_by_handle(ctx, params).await,
+        "rsc_getSocialFeed" => rsc_get_social_feed(ctx, params).await,
+        "rsc_getSocialPost" => rsc_get_social_post(ctx, params).await,
+        "rsc_getSocialFollows" => rsc_get_social_follows(ctx, params).await,
+        "rsc_getSocialProfilePosts" => rsc_get_social_profile_posts(ctx, params).await,
+        "rsc_getSocialStories" => rsc_get_social_stories(ctx, params).await,
+        "rsc_getSocialFollowers" => rsc_get_social_followers(ctx, params).await,
+        "rsc_getSocialNotices" => rsc_get_social_notices(ctx, params).await,
+        "rsc_getSocialMailbox" => rsc_get_social_mailbox(ctx, params).await,
+        "rsc_putSocialMail" => rsc_put_social_mail(ctx, params).await,
+        "rsc_putSocialMedia" => rsc_put_social_media(ctx, params).await,
+        "rsc_getSocialMedia" => rsc_get_social_media(ctx, params).await,
         #[cfg(feature = "amm-admin-rpc")]
         "rsc_adminRegisterAsset" => rsc_admin_register_asset(ctx, params, meta).await,
         #[cfg(feature = "amm-admin-rpc")]
@@ -398,6 +411,169 @@ fn normalize_id32(input: &str) -> Result<String, RpcError> {
         return Err(RpcError::InvalidParams);
     }
     Ok(hex)
+}
+
+fn optional_nullable_string<'a>(
+    map: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a str>, RpcError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if value.is_empty() => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(RpcError::InvalidParams),
+    }
+}
+
+fn social_service(ctx: &RpcContext) -> Result<&std::sync::Arc<dyn crate::SocialService>, RpcError> {
+    ctx.social.as_ref().ok_or(RpcError::MethodNotFound)
+}
+
+async fn rsc_get_social_profile(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["account"])?;
+    let account = require_string(map, "account")?;
+    social_service(ctx)?
+        .social_profile(account)
+        .await
+        .map_err(map_service_error)
+}
+
+async fn rsc_get_social_profile_by_handle(
+    ctx: &RpcContext,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["handle"])?;
+    let handle = require_string(map, "handle")?;
+    social_service(ctx)?
+        .social_profile_by_handle(handle)
+        .await
+        .map_err(map_service_error)
+}
+
+async fn rsc_get_social_feed(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["account", "tab", "after"])?;
+    let account = require_string(map, "account")?;
+    let tab = require_string(map, "tab")?;
+    let after = optional_nullable_string(map, "after")?.map(str::to_string);
+    social_service(ctx)?
+        .social_feed(account, tab, after)
+        .await
+        .map_err(map_service_error)
+}
+
+async fn rsc_get_social_post(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["post_hash"])?;
+    let post_hash = require_string(map, "post_hash")?;
+    social_service(ctx)?
+        .social_post(post_hash)
+        .await
+        .map_err(map_service_error)
+}
+
+async fn rsc_get_social_follows(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["account"])?;
+    let account = require_string(map, "account")?;
+    social_service(ctx)?
+        .social_follows(account)
+        .await
+        .map_err(map_service_error)
+}
+
+async fn rsc_get_social_profile_posts(
+    ctx: &RpcContext,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["account", "viewer", "after"])?;
+    let account = require_string(map, "account")?;
+    let viewer = require_string(map, "viewer")?;
+    let after = optional_nullable_string(map, "after")?.map(str::to_string);
+    social_service(ctx)?
+        .social_profile_posts(account, viewer, after)
+        .await
+        .map_err(map_service_error)
+}
+
+async fn rsc_get_social_stories(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["account"])?;
+    let account = require_string(map, "account")?;
+    social_service(ctx)?
+        .social_stories(account)
+        .await
+        .map_err(map_service_error)
+}
+
+async fn rsc_get_social_followers(
+    ctx: &RpcContext,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["account", "after"])?;
+    let account = require_string(map, "account")?;
+    let after = optional_nullable_string(map, "after")?.map(str::to_string);
+    social_service(ctx)?
+        .social_followers(account, after)
+        .await
+        .map_err(map_service_error)
+}
+
+async fn rsc_get_social_notices(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["account", "after"])?;
+    let account = require_string(map, "account")?;
+    let after = optional_nullable_string(map, "after")?.map(str::to_string);
+    social_service(ctx)?
+        .social_notices(account, after)
+        .await
+        .map_err(map_service_error)
+}
+
+async fn rsc_get_social_mailbox(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["account", "after"])?;
+    let account = require_string(map, "account")?;
+    let after = optional_nullable_string(map, "after")?.map(str::to_string);
+    social_service(ctx)?
+        .social_mailbox(account, after)
+        .await
+        .map_err(map_service_error)
+}
+
+async fn rsc_put_social_mail(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["signed_transaction", "ciphertext"])?;
+    let signed = require_string(map, "signed_transaction")?;
+    let ciphertext = require_string(map, "ciphertext")?;
+    social_service(ctx)?
+        .social_put_mail(signed, ciphertext)
+        .await
+        .map_err(map_service_error)
+}
+
+async fn rsc_put_social_media(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["data"])?;
+    let data = require_string(map, "data")?;
+    social_service(ctx)?
+        .social_put_media(data)
+        .await
+        .map_err(map_service_error)
+}
+
+async fn rsc_get_social_media(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["hash"])?;
+    let hash = require_string(map, "hash")?;
+    social_service(ctx)?
+        .social_get_media(hash)
+        .await
+        .map_err(map_service_error)
 }
 
 fn optional_string<'a>(

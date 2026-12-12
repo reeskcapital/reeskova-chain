@@ -61,10 +61,21 @@ pub fn classify_method(method: &str) -> MethodClass {
         | "rsc_quoteSwap"
         | "rsc_quoteAddLiquidity"
         | "rsc_getLpPosition"
-        | "rsc_getValidators"
-        | "rsc_getFinality" => MethodClass::Read,
+        |         "rsc_getValidators"
+        | "rsc_getFinality"
+        | "rsc_getSocialProfile"
+        | "rsc_getSocialProfileByHandle"
+        | "rsc_getSocialFeed"
+        | "rsc_getSocialPost"
+        | "rsc_getSocialFollows"
+        | "rsc_getSocialProfilePosts"
+        | "rsc_getSocialStories"
+        | "rsc_getSocialFollowers"
+        | "rsc_getSocialNotices"
+        | "rsc_getSocialMailbox"
+        | "rsc_getSocialMedia" => MethodClass::Read,
         "rsc_getBlock" | "rsc_getBlockByHeight" | "rsc_getTransaction" => MethodClass::Archive,
-        "rsc_sendTransaction" => MethodClass::Submit,
+        "rsc_sendTransaction" | "rsc_putSocialMail" | "rsc_putSocialMedia" => MethodClass::Submit,
         _ => MethodClass::Local,
     }
 }

@@ -3875,6 +3875,7 @@ dependencies = [
  "rsc-genesis",
  "rsc-ledger",
  "rsc-mempool",
+ "rsc-mobile-node",
  "rsc-monetary",
  "rsc-p2p",
  "rsc-registry",

@@ -265,6 +265,8 @@ pub struct RpcContext {
     pub consensus: Arc<dyn ConsensusService>,
     /// Ledger de activos / AMM. `None` → lecturas de asset responden unavailable.
     pub amm: Option<Arc<dyn AmmService>>,
+    /// Perfiles, feed y buzón. `None` → los métodos sociales responden `-32601`.
+    pub social: Option<Arc<dyn SocialService>>,
     /// Token esperado para `rsc_admin*` (testnet). Solo con feature `amm-admin-rpc`.
     #[cfg(feature = "amm-admin-rpc")]
     pub amm_admin_token: Option<String>,
@@ -285,6 +287,7 @@ impl RpcContext {
             state,
             consensus,
             amm: None,
+            social: None,
             #[cfg(feature = "amm-admin-rpc")]
             amm_admin_token: None,
         }
@@ -293,6 +296,12 @@ impl RpcContext {
     /// Conecta el servicio de activos / AMM (lecturas públicas).
     pub fn with_amm(mut self, amm: Arc<dyn AmmService>) -> Self {
         self.amm = Some(amm);
+        self
+    }
+
+    /// Conecta perfiles, publicaciones y el buzón de sobres cifrados.
+    pub fn with_social(mut self, social: Arc<dyn SocialService>) -> Self {
+        self.social = Some(social);
         self
     }
 
@@ -685,6 +694,37 @@ pub trait AmmService: Send + Sync {
 pub trait ConsensusService: Send + Sync {
     fn validators(&self) -> ServiceFut<'_, Vec<RpcValidator>>;
     fn finality(&self) -> ServiceFut<'_, RpcFinality>;
+}
+
+/// Estado social. La firma la trae el teléfono. El texto de un chat no entra.
+pub trait SocialService: Send + Sync {
+    fn social_profile(&self, account: &str) -> ServiceFut<'_, Value>;
+    fn social_profile_by_handle(&self, handle: &str) -> ServiceFut<'_, Value>;
+    fn social_feed(
+        &self,
+        account: &str,
+        tab: &str,
+        after: Option<String>,
+    ) -> ServiceFut<'_, Value>;
+    fn social_post(&self, post_hash: &str) -> ServiceFut<'_, Value>;
+    fn social_follows(&self, account: &str) -> ServiceFut<'_, Value>;
+    fn social_profile_posts(
+        &self,
+        account: &str,
+        viewer: &str,
+        after: Option<String>,
+    ) -> ServiceFut<'_, Value>;
+    fn social_stories(&self, account: &str) -> ServiceFut<'_, Value>;
+    fn social_followers(&self, account: &str, after: Option<String>) -> ServiceFut<'_, Value>;
+    fn social_notices(&self, account: &str, after: Option<String>) -> ServiceFut<'_, Value>;
+    fn social_mailbox(&self, account: &str, after: Option<String>) -> ServiceFut<'_, Value>;
+    fn social_put_mail(
+        &self,
+        signed_transaction: &str,
+        ciphertext: &str,
+    ) -> ServiceFut<'_, Value>;
+    fn social_put_media(&self, data: &str) -> ServiceFut<'_, Value>;
+    fn social_get_media(&self, hash: &str) -> ServiceFut<'_, Value>;
 }
 
 pub fn success(id: RpcId, result: Value) -> RpcResponse {
