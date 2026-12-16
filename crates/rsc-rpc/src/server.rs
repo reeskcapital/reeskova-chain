@@ -88,6 +88,7 @@ pub fn build_router(ctx: RpcContext, config: RpcConfig) -> Router {
         .route("/wallet", get(wallet_lookup))
         .route("/wallet/create", post(wallet_create))
         .route("/wallet/login", post(wallet_login))
+        .route("/wallet/password", post(wallet_password))
         .layer(RequestBodyLimitLayer::new(max_body))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -292,6 +293,10 @@ async fn wallet_create(State(state): State<AppState>, Json(body): Json<Value>) -
 
 async fn wallet_login(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
     swap_call(&state, "rsc_openWallet", body).await
+}
+
+async fn wallet_password(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+    swap_call(&state, "rsc_resetWalletPassword", body).await
 }
 
 async fn swap_call(state: &AppState, method: &str, params: Value) -> Response {

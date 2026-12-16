@@ -36,6 +36,22 @@ pub fn is_social_envelope(raw: &[u8]) -> bool {
     raw.starts_with(SOCIAL_ENVELOPE_PREFIX)
 }
 
+/// Prefijo del nombre de wallet dentro de un bloque.
+///
+/// No es una [`Transaction`]. El libro monetario lo salta. El sobre lleva la
+/// firma de la wallet, su clave pública y el nombre. La frase no va aquí.
+pub const WALLET_NAME_PREFIX: &[u8] = b"RSC/WALLET-NAME/V1\n";
+
+/// `true` si el bloque trae un nombre de wallet, no un movimiento de saldo.
+pub fn is_wallet_name_envelope(raw: &[u8]) -> bool {
+    raw.starts_with(WALLET_NAME_PREFIX)
+}
+
+/// Sobre que el ledger no interpreta: social o nombre de wallet.
+pub fn is_block_note(raw: &[u8]) -> bool {
+    is_social_envelope(raw) || is_wallet_name_envelope(raw)
+}
+
 /// Carga útil de una transacción v1.
 ///
 /// Alta de cuenta, transferencia nativa e instrucción AMM opaca. El ledger no

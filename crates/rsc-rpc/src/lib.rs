@@ -88,6 +88,8 @@ pub const ERR_REQUEST_TOO_LARGE: i32 = -32003;
 pub const ERR_TIMEOUT: i32 = -32004;
 pub const ERR_UNAVAILABLE: i32 = -32005;
 pub const ERR_TX_REJECTED: i32 = -32006;
+/// El nombre de wallet ya está grabado en la cadena.
+pub const ERR_NAME_TAKEN: i32 = -32007;
 
 /// Identificador JSON-RPC 2.0. Se preserva tal cual en la respuesta.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +153,7 @@ pub enum RpcError {
     Timeout,
     ServiceUnavailable,
     TransactionRejected,
+    NameTaken,
 }
 
 impl RpcError {
@@ -168,6 +171,7 @@ impl RpcError {
             Self::Timeout => ERR_TIMEOUT,
             Self::ServiceUnavailable => ERR_UNAVAILABLE,
             Self::TransactionRejected => ERR_TX_REJECTED,
+            Self::NameTaken => ERR_NAME_TAKEN,
         }
     }
 
@@ -186,6 +190,7 @@ impl RpcError {
             Self::Timeout => "timeout",
             Self::ServiceUnavailable => "service unavailable",
             Self::TransactionRejected => "transaction rejected",
+            Self::NameTaken => "Ese nombre ya existe. Crea uno nuevo.",
         }
     }
 
@@ -215,6 +220,7 @@ pub enum ServiceError {
     InvalidState,
     ConsensusUnavailable,
     Internal,
+    NameTaken,
 }
 
 /// Tabla única de mapping interno → RPC.
@@ -227,6 +233,7 @@ pub fn map_service_error(err: ServiceError) -> RpcError {
         ServiceError::InvalidTransaction => RpcError::TransactionRejected,
         ServiceError::InvalidState => RpcError::InvalidParams,
         ServiceError::Internal => RpcError::InternalError,
+        ServiceError::NameTaken => RpcError::NameTaken,
     }
 }
 
@@ -577,6 +584,16 @@ pub trait NodeService: Send + Sync {
     /// Crea una wallet y reserva `name`. El nombre repetido se rechaza.
     /// `password` solo se usa para armar el verificador; no se guarda ni firma.
     fn register_named_wallet(&self, _name: &str, _password: &str) -> ServiceFut<'_, RpcWallet> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
+
+    /// La frase de esa wallet cambia la contraseña. La contraseña no se publica.
+    fn reset_named_password(
+        &self,
+        _name: &str,
+        _phrase: &str,
+        _password: &str,
+    ) -> ServiceFut<'_, RpcWallet> {
         Box::pin(async { Err(ServiceError::Unavailable) })
     }
 

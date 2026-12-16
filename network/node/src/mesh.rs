@@ -702,7 +702,7 @@ fn import_block(
     let ledger_only: Vec<_> = block
         .transactions
         .iter()
-        .filter(|raw| !rsc_ledger::is_social_envelope(&raw.0))
+        .filter(|raw| !rsc_ledger::is_block_note(&raw.0))
         .collect();
     if ledger_only.is_empty() {
         let root = body.state.state_root().map_err(|err| err.to_string())?;

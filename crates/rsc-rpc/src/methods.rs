@@ -66,6 +66,7 @@ pub async fn dispatch_with_meta(
         "rsc_linkNodeWallet" => rsc_link_node_wallet(ctx, params).await,
         "rsc_createNamedWallet" => rsc_create_named_wallet(ctx, params).await,
         "rsc_openWallet" => rsc_open_wallet(ctx, params).await,
+        "rsc_resetWalletPassword" => rsc_reset_wallet_password(ctx, params).await,
         "rsc_lookupName" => rsc_lookup_name(ctx, params).await,
         "rsc_getSocialProfile" => rsc_get_social_profile(ctx, params).await,
         "rsc_getSocialProfileByHandle" => rsc_get_social_profile_by_handle(ctx, params).await,
@@ -160,6 +161,25 @@ async fn rsc_open_wallet(ctx: &RpcContext, params: Option<&Value>) -> Result<Val
     let wallet = ctx
         .node
         .open_named_wallet(name, phrase, password)
+        .await
+        .map_err(map_service_error)?;
+    serde_json::to_value(wallet).map_err(|_| RpcError::InternalError)
+}
+
+/// `rsc_resetWalletPassword` — la frase cambia la contraseña de ese nombre.
+/// Params: `{ "name", "seed_phrase", "password" }`. La contraseña no se devuelve.
+async fn rsc_reset_wallet_password(
+    ctx: &RpcContext,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["name", "seed_phrase", "password"])?;
+    let name = require_string(map, "name")?;
+    let phrase = require_string(map, "seed_phrase")?;
+    let password = require_string(map, "password")?;
+    let wallet = ctx
+        .node
+        .reset_named_password(name, phrase, password)
         .await
         .map_err(map_service_error)?;
     serde_json::to_value(wallet).map_err(|_| RpcError::InternalError)

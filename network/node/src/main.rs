@@ -971,6 +971,7 @@ fn commit_created(
     store: &RocksDbChainStore,
     opening: &WalletOpening,
     proposer: AccountId,
+    name_wires: &[Vec<u8>],
 ) -> Result<(), String> {
     let public =
         rsc_crypto::PublicKey::from_bytes(&opening.public_key).map_err(|err| err.to_string())?;
@@ -1028,7 +1029,13 @@ fn commit_created(
             state_root: Hash(*commitment.new_root().as_bytes()),
             proposer,
         },
-        transactions: vec![RawTransaction(opening.raw.clone())],
+        transactions: {
+            let mut transactions = vec![RawTransaction(opening.raw.clone())];
+            for wire in name_wires {
+                transactions.push(RawTransaction(wire.clone()));
+            }
+            transactions
+        },
     };
     block.header.transactions_root = block.compute_transaction_root();
     let encoded = encode_block(&block).map_err(|err| err.to_string())?;
@@ -1694,7 +1701,7 @@ fn produce_block(
             .front()
             .cloned();
         if let Some(opening) = opening {
-            match commit_created(state, store, &opening, AccountId::ZERO) {
+            match commit_created(state, store, &opening, AccountId::ZERO, &[]) {
                 Ok(()) => {
                     wallets.lock().map_err(|err| err.to_string())?.pop_front();
                 }
@@ -2000,8 +2007,11 @@ fn seal_social(
     pool: &Mempool,
     proposer: AccountId,
     social: &social::SocialBook,
+    names: &names::NameBook,
 ) -> Result<(), String> {
-    let queued = social.queued_wires();
+    let mut queued = social.queued_wires();
+    let name_wires = names.queued_wires();
+    queued.extend(name_wires.iter().cloned());
     seal_pending_with(state, store, pool, proposer, &queued)?;
     if queued.is_empty() {
         return Ok(());
@@ -2018,8 +2028,20 @@ fn seal_social(
         .into_iter()
         .filter(|wire| block.transactions.iter().any(|raw| raw.0 == *wire))
         .collect();
-    if !included.is_empty() {
-        social.mark_anchored(&included, &encode_hex(&tip.0 .0), block.header.height.0);
+    let social_included: Vec<Vec<u8>> = included
+        .iter()
+        .filter(|wire| rsc_ledger::is_social_envelope(wire))
+        .cloned()
+        .collect();
+    if !social_included.is_empty() {
+        social.mark_anchored(&social_included, &encode_hex(&tip.0 .0), block.header.height.0);
+    }
+    let names_included: Vec<Vec<u8>> = included
+        .into_iter()
+        .filter(|wire| rsc_ledger::is_wallet_name_envelope(wire))
+        .collect();
+    if !names_included.is_empty() {
+        names.mark_anchored(&names_included);
     }
     Ok(())
 }
@@ -2031,6 +2053,7 @@ fn extend_linked_chain(
     wallets: &Mutex<VecDeque<WalletOpening>>,
     data_dir: &str,
     social: &social::SocialBook,
+    names: &names::NameBook,
 ) -> Result<(), String> {
     let Some(seat) = operator_seat(data_dir)? else {
         return Ok(());
@@ -2048,18 +2071,20 @@ fn extend_linked_chain(
         .front()
         .cloned();
     if let Some(opening) = opening {
-        match commit_created(state, store, &opening, proposer) {
+        let name_wires = names.queued_wires();
+        match commit_created(state, store, &opening, proposer, &name_wires) {
             Ok(()) => {
                 wallets.lock().map_err(|err| err.to_string())?.pop_front();
+                names.mark_anchored(&name_wires);
             }
             Err(err) if err.contains("account already exists") => {
                 wallets.lock().map_err(|err| err.to_string())?.pop_front();
-                seal_social(state, store, pool, proposer, social)?;
+                seal_social(state, store, pool, proposer, social, names)?;
             }
             Err(err) => return Err(err),
         }
     } else {
-        seal_social(state, store, pool, proposer, social)?;
+        seal_social(state, store, pool, proposer, social, names)?;
     }
     let engine = settlement_engine(store)?;
     let tip = store
@@ -2519,7 +2544,12 @@ fn shared_chain(
     RpcContext,
     Arc<Mutex<ChainBody>>,
     Arc<Mutex<VecDeque<WalletOpening>>>,
+    Arc<names::NameBook>,
 ) {
+    let names = Arc::new(names::NameBook::open(
+        PathBuf::from(&config.data_dir).join("wallet-names.json"),
+    ));
+    replay_names(&names, &store);
     let chain = Arc::new(Mutex::new(ChainBody {
         state,
         store,
@@ -2527,9 +2557,6 @@ fn shared_chain(
     }));
     let wallets = Arc::new(Mutex::new(VecDeque::new()));
     let rpc_endpoints = build_rpc_directory(config);
-    let names = Arc::new(names::NameBook::open(
-        PathBuf::from(&config.data_dir).join("wallet-names.json"),
-    ));
     if let Some(proof) = operator.as_ref() {
         names::ensure_public_name(
             &names,
@@ -2546,7 +2573,7 @@ fn shared_chain(
         pool,
         wallets: Arc::clone(&wallets),
         rpc_endpoints,
-        names,
+        names: Arc::clone(&names),
         outbound,
         committee,
         operator_path: operator_path(&config.data_dir),
@@ -2569,7 +2596,7 @@ fn shared_chain(
     };
     #[cfg(not(feature = "amm-admin-rpc"))]
     let _ = &config.amm_admin_token;
-    (context, chain, wallets)
+    (context, chain, wallets, names)
 }
 
 fn default_p2p_listen() -> Result<rsc_p2p::Multiaddr, String> {
@@ -3097,7 +3124,7 @@ fn serve_rpc(
         }
         operator = Some(proof);
     }
-    let (context, chain, wallets) = shared_chain(
+    let (context, chain, wallets, names) = shared_chain(
         config,
         state,
         store,
@@ -3243,6 +3270,7 @@ fn serve_rpc(
                                 &wallets,
                                 &data_dir,
                                 &social,
+                                &names,
                             ) {
                                 eprintln!("sello: {err}");
                             }
@@ -3310,6 +3338,10 @@ fn rpc_block(block: &Block) -> Result<RpcBlock, ServiceError> {
         if rsc_ledger::is_social_envelope(&raw.0) {
             let id = social::envelope_id(&raw.0).ok_or(ServiceError::Internal)?;
             transactions.push(id);
+            continue;
+        }
+        if rsc_ledger::is_wallet_name_envelope(&raw.0) {
+            transactions.push(encode_hex(&rsc_crypto::hash(&raw.0).to_bytes()));
             continue;
         }
         let transaction =
@@ -3872,7 +3904,7 @@ impl NodeService for NodeRpc {
             Err(()) => return failed(ServiceError::InvalidState),
         };
         if self.names.lookup(&display).is_ok() {
-            return failed(ServiceError::InvalidState);
+            return failed(ServiceError::NameTaken);
         }
         let wallet = match rsc_wallet::Wallet::generate() {
             Ok(wallet) => wallet,
@@ -3883,7 +3915,7 @@ impl NodeService for NodeRpc {
             Err(_) => return failed(ServiceError::Internal),
         };
         let record = names::NameRecord {
-            name: display,
+            name: display.clone(),
             address: wallet.address().to_string(),
             account_id: wallet.account_id_hex(),
             public_key: wallet.public_key_hex(),
@@ -3891,7 +3923,10 @@ impl NodeService for NodeRpc {
             password_hash,
         };
         if self.names.insert(record).is_err() {
-            return failed(ServiceError::InvalidState);
+            return failed(ServiceError::NameTaken);
+        }
+        if self.names.queue_claim(&wallet, &display).is_err() {
+            return failed(ServiceError::NameTaken);
         }
         let response = wallet_response(&wallet);
         match self.wallets.lock() {
@@ -3923,6 +3958,37 @@ impl NodeService for NodeRpc {
         };
         if wallet.account_id_hex() != record.account_id || wallet.address() != record.address {
             return failed(ServiceError::InvalidState);
+        }
+        ready(wallet_response(&wallet))
+    }
+
+    fn reset_named_password(
+        &self,
+        name: &str,
+        phrase: &str,
+        password: &str,
+    ) -> ServiceFut<'_, rsc_rpc::RpcWallet> {
+        let record = match self.names.lookup(name) {
+            Ok(record) => record,
+            Err(()) => return failed(ServiceError::NotFound),
+        };
+        let wallet = match rsc_wallet::Wallet::from_phrase(phrase) {
+            Ok(wallet) => wallet,
+            Err(_) => return failed(ServiceError::InvalidState),
+        };
+        if wallet.account_id_hex() != record.account_id || wallet.address() != record.address {
+            return failed(ServiceError::InvalidState);
+        }
+        let (password_salt, password_hash) = match names::seal_password(password) {
+            Ok(sealed) => sealed,
+            Err(()) => return failed(ServiceError::InvalidState),
+        };
+        if self
+            .names
+            .replace_password(name, &record.account_id, password_salt, password_hash)
+            .is_err()
+        {
+            return failed(ServiceError::Internal);
         }
         ready(wallet_response(&wallet))
     }
@@ -4366,6 +4432,21 @@ impl NodeRpc {
         for block in &blocks {
             let block_hash = block.block_hash().map_err(|_| ServiceError::Internal)?;
             for raw in &block.transactions {
+                if rsc_ledger::is_wallet_name_envelope(&raw.0) {
+                    let id = encode_hex(&rsc_crypto::hash(&raw.0).to_bytes());
+                    if id == tx_hash {
+                        return Ok(RpcTransaction {
+                            hash: tx_hash.to_string(),
+                            raw: encode_hex(&raw.0),
+                            status: "included".into(),
+                            block_height: Some(block.header.height.0),
+                            block_hash: Some(hash_hex(&block_hash)),
+                            index: Some(index),
+                        });
+                    }
+                    index = index.checked_add(1).ok_or(ServiceError::Internal)?;
+                    continue;
+                }
                 if rsc_ledger::is_social_envelope(&raw.0) {
                     if social::envelope_id(&raw.0).as_deref() == Some(tx_hash) {
                         return Ok(RpcTransaction {
@@ -4397,6 +4478,24 @@ impl NodeRpc {
             }
         }
         Err(ServiceError::NotFound)
+    }
+}
+
+fn replay_names(book: &names::NameBook, store: &RocksDbChainStore) {
+    let mut height = 0u64;
+    loop {
+        let Ok(Some(hash)) = store.get_block_by_height(BlockHeight(height)) else {
+            break;
+        };
+        let Ok(Some(block)) = store.get_block(&hash) else {
+            break;
+        };
+        for raw in &block.transactions {
+            if rsc_ledger::is_wallet_name_envelope(&raw.0) {
+                book.ingest_included(&raw.0);
+            }
+        }
+        height = height.saturating_add(1);
     }
 }
 
@@ -4449,7 +4548,7 @@ fn rebuild_ledger(store: &RocksDbChainStore) -> Result<Ledger, String> {
     let mut ledger = Ledger::new();
     for block in &blocks {
         for raw in &block.transactions {
-            if rsc_ledger::is_social_envelope(&raw.0) {
+            if rsc_ledger::is_block_note(&raw.0) {
                 continue;
             }
             let transaction =
@@ -7440,7 +7539,7 @@ mod tests {
         let (_dir, state, store) = opened();
         let (pool, _execution, mut consensus) = super::open_services(&store).unwrap();
         super::resume(&state, &store, &pool, &mut consensus).unwrap();
-        let (ctx, chain, wallets) = super::shared_chain(
+        let (ctx, chain, wallets, _names) = super::shared_chain(
             &config_at("unused", "devnet", 3),
             state,
             store,
