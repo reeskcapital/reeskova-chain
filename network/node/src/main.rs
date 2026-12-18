@@ -1,6 +1,6 @@
 //! Lee la configuración, abre una base, escribe el bloque 0 si falta el tip, reconstruye el ledger, arranca el mempool y el swarm. El motor de consenso solo existe si el génesis trae un comité. Con `RSC_BLOCK_PRODUCER=1` este proceso sella un bloque por intervalo: el `proposer` es la wallet ligada en `operator.json`, y la liquidación paga esa cuenta si minó. Sin esa variable retiene el bloque que llega por gossip y solo lo escribe cuando el comité lo finaliza.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::env;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -153,7 +153,9 @@ fn run() -> Result<(), String> {
     let (state, store) = share_database(db).map_err(|err| err.to_string())?;
     ensure_tip(&state, &store, &config)?;
     ensure_usdt_pool(&store, &config)?;
+    eprintln!("leyendo la cadena");
     rebuild_ledger(&store)?;
+    eprintln!("cadena leída");
     let (pool, execution) = open_pool(&store)?;
     let consensus = open_observer(&store, &config)?;
     let consensus = match consensus {
@@ -4674,11 +4676,10 @@ impl NodeRpc {
 }
 
 fn replay_names(book: &names::NameBook, store: &RocksDbChainStore) {
-    let mut height = 0u64;
-    loop {
-        let Ok(Some(hash)) = store.get_block_by_height(BlockHeight(height)) else {
-            break;
-        };
+    let Ok(hashes) = canonical_hashes(store) else {
+        return;
+    };
+    for hash in hashes {
         let Ok(Some(block)) = store.get_block(&hash) else {
             break;
         };
@@ -4687,16 +4688,14 @@ fn replay_names(book: &names::NameBook, store: &RocksDbChainStore) {
                 book.ingest_included(&raw.0);
             }
         }
-        height = height.saturating_add(1);
     }
 }
 
 fn replay_social(book: &social::SocialBook, store: &RocksDbChainStore) {
-    let mut height = 0u64;
-    loop {
-        let Ok(Some(hash)) = store.get_block_by_height(BlockHeight(height)) else {
-            break;
-        };
+    let Ok(hashes) = canonical_hashes(store) else {
+        return;
+    };
+    for hash in hashes {
         let Ok(Some(block)) = store.get_block(&hash) else {
             break;
         };
@@ -4711,7 +4710,6 @@ fn replay_social(book: &social::SocialBook, store: &RocksDbChainStore) {
                 );
             }
         }
-        height = height.saturating_add(1);
     }
 }
 
@@ -4753,18 +4751,17 @@ fn rebuild_ledger(store: &RocksDbChainStore) -> Result<Ledger, String> {
     Ok(ledger)
 }
 
-fn canonical_blocks(store: &RocksDbChainStore) -> Result<Vec<Block>, String> {
+fn canonical_hashes(store: &RocksDbChainStore) -> Result<Vec<BlockHash>, String> {
     let mut current = store
         .get_canonical_tip()
         .map_err(|err| err.to_string())?
         .ok_or("falta tip")?;
     let mut toward_genesis = Vec::new();
-    let mut seen = Vec::new();
+    let mut seen = HashSet::new();
     loop {
-        if seen.contains(&current) {
+        if !seen.insert(current) {
             return Err("ciclo en la cadena".into());
         }
-        seen.push(current);
         let block = store
             .get_block(&current)
             .map_err(|err| err.to_string())?
@@ -4775,7 +4772,7 @@ fn canonical_blocks(store: &RocksDbChainStore) -> Result<Vec<Block>, String> {
         }
         let parent = block.header.previous_block_hash;
         let is_genesis = block.header.height == BlockHeight::GENESIS;
-        toward_genesis.push(block);
+        toward_genesis.push((hash, block.header.height, parent));
         if is_genesis {
             if parent != BlockHash::ZERO {
                 return Err("genesis inconsistente".into());
@@ -4785,24 +4782,33 @@ fn canonical_blocks(store: &RocksDbChainStore) -> Result<Vec<Block>, String> {
         current = parent;
     }
     toward_genesis.reverse();
-    for (index, block) in toward_genesis.iter().enumerate() {
-        let height = u64::try_from(index).map_err(|_| "altura inconsistente")?;
-        if block.header.height != BlockHeight(height) {
+    for (index, (_, height, parent)) in toward_genesis.iter().enumerate() {
+        let expected = u64::try_from(index).map_err(|_| "altura inconsistente")?;
+        if *height != BlockHeight(expected) {
             return Err("altura inconsistente".into());
         }
-        if index == 0 && block.header.previous_block_hash != BlockHash::ZERO {
+        if index == 0 && *parent != BlockHash::ZERO {
             return Err("genesis inconsistente".into());
         }
-        if index > 0 {
-            let parent = toward_genesis[index - 1]
-                .block_hash()
-                .map_err(|err| err.to_string())?;
-            if block.header.previous_block_hash != parent {
-                return Err("padre distinto".into());
-            }
+        if index > 0 && *parent != toward_genesis[index - 1].0 {
+            return Err("padre distinto".into());
         }
     }
-    Ok(toward_genesis)
+    Ok(toward_genesis.into_iter().map(|(hash, _, _)| hash).collect())
+}
+
+fn canonical_blocks(store: &RocksDbChainStore) -> Result<Vec<Block>, String> {
+    let hashes = canonical_hashes(store)?;
+    let mut blocks = Vec::with_capacity(hashes.len());
+    for hash in hashes {
+        blocks.push(
+            store
+                .get_block(&hash)
+                .map_err(|err| err.to_string())?
+                .ok_or("bloque ausente")?,
+        );
+    }
+    Ok(blocks)
 }
 
 fn share_database(db: Arc<RscDatabase>) -> Result<(State, RocksDbChainStore), StateError> {
