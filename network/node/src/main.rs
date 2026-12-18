@@ -1,9 +1,9 @@
 //! Lee la configuración, abre una base, escribe el bloque 0 si falta el tip, reconstruye el ledger, arranca el mempool y el swarm. El motor de consenso solo existe si el génesis trae un comité. Con `RSC_BLOCK_PRODUCER=1` este proceso sella un bloque por intervalo: el `proposer` es la wallet ligada en `operator.json`, y la liquidación paga esa cuenta si minó. Sin esa variable retiene el bloque que llega por gossip y solo lo escribe cuando el comité lo finaliza.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::env;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -3619,6 +3619,100 @@ fn parse_amount(s: &str) -> Result<rsc_core::Amount, ServiceError> {
         .map(rsc_core::Amount)
 }
 
+const PAY_USDT_CEILING_MAX: u128 = 1_000_000_000;
+const BASE_USDT: &str = "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2";
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct PayLink {
+    account: String,
+    amount: String,
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct PayBook {
+    #[serde(default)]
+    links: BTreeMap<String, PayLink>,
+}
+
+fn account_id_from_public(key: &rsc_crypto::PublicKey) -> [u8; 32] {
+    let key_id = key.key_id();
+    let mut builder = rsc_crypto::HashBuilder::new();
+    builder.update(b"RSC/STATE/ACCOUNT-ID/V1");
+    builder.update(key_id.as_bytes());
+    builder.finalize().to_bytes()
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn parse_base_address(value: &str) -> Result<String, ServiceError> {
+    let text = value.trim().to_ascii_lowercase();
+    let bare = text.strip_prefix("0x").unwrap_or(text.as_str());
+    if bare.len() != 40 || !bare.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ServiceError::InvalidState);
+    }
+    Ok(format!("0x{bare}"))
+}
+
+fn read_pay_book(path: &Path) -> Result<PayBook, ()> {
+    if !path.exists() {
+        return Ok(PayBook::default());
+    }
+    let text = std::fs::read_to_string(path).map_err(|_| ())?;
+    serde_json::from_str(&text).map_err(|_| ())
+}
+
+fn write_pay_book(path: &Path, book: &PayBook) -> Result<(), ()> {
+    let text = serde_json::to_string(book).map_err(|_| ())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|_| ())?;
+    std::fs::rename(&tmp, path).map_err(|_| ())
+}
+
+async fn base_usdt_balance(address: &str) -> Result<u128, ()> {
+    let data = format!(
+        "0x70a08231{}",
+        format!("{:0>64}", address.trim_start_matches("0x"))
+    );
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_call",
+        "params": [{"to": BASE_USDT, "data": data}, "latest"]
+    });
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|_| ())?;
+    let left = base_quantity(&client, "https://mainnet.base.org", &body).await?;
+    let right = base_quantity(&client, "https://base-rpc.publicnode.com", &body).await?;
+    if left != right {
+        return Err(());
+    }
+    Ok(left)
+}
+
+async fn base_quantity(client: &reqwest::Client, url: &str, body: &serde_json::Value) -> Result<u128, ()> {
+    let response = client.post(url).json(body).send().await.map_err(|_| ())?;
+    let payload: serde_json::Value = response.json().await.map_err(|_| ())?;
+    let text = payload.get("result").and_then(|value| value.as_str()).ok_or(())?;
+    let bare = text.trim().trim_start_matches("0x");
+    if bare.is_empty() {
+        return Ok(0);
+    }
+    if bare.len() > 32 || !bare.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(());
+    }
+    u128::from_str_radix(bare, 16).map_err(|_| ())
+}
+
 fn pool_status_str(status: rsc_amm::PoolStatus) -> &'static str {
     match status {
         rsc_amm::PoolStatus::Created => "created",
@@ -3991,6 +4085,104 @@ impl NodeService for NodeRpc {
             return failed(ServiceError::Internal);
         }
         ready(wallet_response(&wallet))
+    }
+
+    fn claim_pay_deposit(
+        &self,
+        account: &str,
+        public_key: &str,
+        signature: &str,
+        base_address: &str,
+    ) -> ServiceFut<'_, &'static str> {
+        let account_id = match parse_account_id(account) {
+            Ok(account_id) => account_id,
+            Err(err) => return failed(err),
+        };
+        let key_bytes = match decode_hex(public_key) {
+            Ok(bytes) => bytes,
+            Err(_) => return failed(ServiceError::InvalidState),
+        };
+        let public_key = match rsc_crypto::PublicKey::from_bytes(&key_bytes) {
+            Ok(key) => key,
+            Err(_) => return failed(ServiceError::InvalidState),
+        };
+        if account_id_from_public(&public_key) != account_id.0 {
+            return failed(ServiceError::InvalidState);
+        }
+        let signature_bytes = match decode_hex(signature) {
+            Ok(bytes) => bytes,
+            Err(_) => return failed(ServiceError::InvalidState),
+        };
+        let signature = match rsc_crypto::Signature::from_bytes(&signature_bytes) {
+            Ok(signature) => signature,
+            Err(_) => return failed(ServiceError::InvalidState),
+        };
+        let base_address = match parse_base_address(base_address) {
+            Ok(address) => address,
+            Err(err) => return failed(err),
+        };
+        let message = format!(
+            "RSC/PAY-DEPOSIT/V1\n{}\n{}",
+            hex_lower(&account_id.0),
+            base_address
+        );
+        if rsc_crypto::verify(
+            &public_key,
+            rsc_crypto::CryptoDomain::AccountIdentity,
+            message.as_bytes(),
+            &signature,
+        )
+        .is_err()
+        {
+            return failed(ServiceError::InvalidState);
+        }
+        let chain = Arc::clone(&self.chain);
+        let book_path = self.operator_path.with_file_name("pay-usdt.json");
+        let account_hex = hex_lower(&account_id.0);
+        Box::pin(async move {
+            let seen = base_usdt_balance(&base_address)
+                .await
+                .map_err(|()| ServiceError::Unavailable)?;
+            let claimable = seen.min(PAY_USDT_CEILING_MAX);
+            let chain = chain.lock().map_err(|_| ServiceError::Internal)?;
+            let db = chain.store.database();
+            let state = State::open(Arc::clone(&db)).map_err(|_| ServiceError::Internal)?;
+            let runtime = AmmRuntime::new(db, state);
+            let mut book = read_pay_book(&book_path).map_err(|()| ServiceError::Internal)?;
+            if let Some(link) = book.links.get(&base_address) {
+                if link.account != account_hex {
+                    return Err(ServiceError::InvalidState);
+                }
+            }
+            let prior = book
+                .links
+                .get(&base_address)
+                .and_then(|link| link.amount.parse::<u128>().ok())
+                .unwrap_or(0);
+            if claimable <= prior {
+                return Ok("already");
+            }
+            let amount = claimable - prior;
+            book.links.insert(
+                base_address.clone(),
+                PayLink {
+                    account: account_hex,
+                    amount: claimable.to_string(),
+                },
+            );
+            write_pay_book(&book_path, &book).map_err(|()| ServiceError::Internal)?;
+            let usdt = rsc_amm::AssetId(rsc_genesis::usdt_asset_id());
+            if let Err(err) = runtime.credit_asset(account_id, usdt, rsc_core::Amount(amount)) {
+                if prior == 0 {
+                    book.links.remove(&base_address);
+                } else if let Some(link) = book.links.get_mut(&base_address) {
+                    link.amount = prior.to_string();
+                }
+                let _ = write_pay_book(&book_path, &book);
+                return Err(map_native_amm_err(err));
+            }
+            Ok("credited")
+        })
     }
 
     fn lookup_name(&self, name: &str) -> ServiceFut<'_, rsc_rpc::RpcNameRecord> {

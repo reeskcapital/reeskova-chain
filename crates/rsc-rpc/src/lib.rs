@@ -597,6 +597,18 @@ pub trait NodeService: Send + Sync {
         Box::pin(async { Err(ServiceError::Unavailable) })
     }
 
+    /// Anota en el ledger el USDT que la propia cadena leyó en Base.
+    /// La firma es de la cuenta `rsc…`. No hay token de operador.
+    fn claim_pay_deposit(
+        &self,
+        _account: &str,
+        _public_key: &str,
+        _signature: &str,
+        _base_address: &str,
+    ) -> ServiceFut<'_, &'static str> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
+
     /// Abre la wallet del nombre si la frase y la contraseña son las de esa cuenta.
     fn open_named_wallet(
         &self,

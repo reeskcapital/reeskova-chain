@@ -145,6 +145,12 @@ async fn proxy(
     if req.headers().contains_key("x-rsc-gateway") {
         return error(StatusCode::LOOP_DETECTED, "proxy loop");
     }
+    if *req.method() == Method::OPTIONS {
+        let mut response = Response::new(axum::body::Body::empty());
+        *response.status_mut() = StatusCode::NO_CONTENT;
+        apply_browser_cors(&mut response, req.headers());
+        return response;
+    }
     if !matches!(
         *req.method(),
         Method::GET | Method::POST | Method::HEAD | Method::OPTIONS
@@ -546,6 +552,7 @@ async fn forward_transport(
                             out.headers_mut().insert(axum::http::header::CONTENT_TYPE, value);
                         }
                     }
+                    apply_browser_cors(&mut out, headers);
                     Ok(out)
                 }
                 Err(_) => {
@@ -559,6 +566,31 @@ async fn forward_transport(
             Err(())
         }
     }
+}
+
+fn apply_browser_cors(response: &mut Response, headers: &HeaderMap) {
+    let Some(origin) = headers.get("origin").and_then(|value| value.to_str().ok()) else {
+        return;
+    };
+    if origin.len() > 200
+        || !(origin.starts_with("https://") || origin.starts_with("http://"))
+        || origin.bytes().any(|byte| byte.is_ascii_whitespace())
+    {
+        return;
+    }
+    let Ok(value) = HeaderValue::from_str(origin) else {
+        return;
+    };
+    let headers = response.headers_mut();
+    headers.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static("GET, POST, OPTIONS"),
+    );
+    headers.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+        HeaderValue::from_static("content-type, authorization"),
+    );
 }
 
 fn query_rejected(query: Option<&str>) -> bool {

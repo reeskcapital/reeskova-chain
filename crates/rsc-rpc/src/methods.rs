@@ -68,6 +68,7 @@ pub async fn dispatch_with_meta(
         "rsc_openWallet" => rsc_open_wallet(ctx, params).await,
         "rsc_resetWalletPassword" => rsc_reset_wallet_password(ctx, params).await,
         "rsc_lookupName" => rsc_lookup_name(ctx, params).await,
+        "rsc_claimPayDeposit" => rsc_claim_pay_deposit(ctx, params).await,
         "rsc_getSocialProfile" => rsc_get_social_profile(ctx, params).await,
         "rsc_getSocialProfileByHandle" => rsc_get_social_profile_by_handle(ctx, params).await,
         "rsc_getSocialFeed" => rsc_get_social_feed(ctx, params).await,
@@ -236,6 +237,24 @@ async fn rsc_link_node_wallet(ctx: &RpcContext, params: Option<&Value>) -> Resul
             .map_err(map_service_error)?
     };
     serde_json::to_value(link).map_err(|_| RpcError::InternalError)
+}
+
+/// `rsc_claimPayDeposit` — la cadena lee el USDT de Base y lo anota en el ledger.
+/// Params: `{ "account", "public_key", "signature", "base_address" }`.
+/// `amount` no lo manda la app. La firma la hace la cuenta `rsc…`.
+async fn rsc_claim_pay_deposit(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["account", "public_key", "signature", "base_address"])?;
+    let account = require_string(map, "account")?;
+    let public_key = require_string(map, "public_key")?;
+    let signature = require_string(map, "signature")?;
+    let base_address = require_string(map, "base_address")?;
+    let status = ctx
+        .node
+        .claim_pay_deposit(account, public_key, signature, base_address)
+        .await
+        .map_err(map_service_error)?;
+    Ok(serde_json::json!({ "status": status }))
 }
 
 /// `rsc_lookupName` — dirección pública del nombre. Params: `{ "name" }`.
