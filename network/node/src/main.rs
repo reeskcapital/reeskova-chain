@@ -3693,19 +3693,21 @@ async fn base_usdt_balance(address: &str) -> Result<u128, ()> {
         .timeout(std::time::Duration::from_secs(8))
         .build()
         .map_err(|_| ())?;
-    let left = base_quantity(&client, "https://mainnet.base.org", &body).await?;
-    let right = base_quantity(&client, "https://base-rpc.publicnode.com", &body).await?;
+    let right_body = body.clone();
+    let (left, right) = tokio::join!(
+        base_quantity(&client, "https://mainnet.base.org", &body),
+        base_quantity(&client, "https://base-rpc.publicnode.com", &right_body),
+    );
+    let left = left?;
+    let right = right?;
     if left != right {
         return Err(());
     }
     Ok(left)
 }
 
-async fn base_quantity(client: &reqwest::Client, url: &str, body: &serde_json::Value) -> Result<u128, ()> {
-    let response = client.post(url).json(body).send().await.map_err(|_| ())?;
-    let payload: serde_json::Value = response.json().await.map_err(|_| ())?;
-    let text = payload.get("result").and_then(|value| value.as_str()).ok_or(())?;
-    let bare = text.trim().trim_start_matches("0x");
+fn parse_eth_quantity(text: &str) -> Result<u128, ()> {
+    let bare = text.trim().trim_start_matches("0x").trim_start_matches('0');
     if bare.is_empty() {
         return Ok(0);
     }
@@ -3713,6 +3715,36 @@ async fn base_quantity(client: &reqwest::Client, url: &str, body: &serde_json::V
         return Err(());
     }
     u128::from_str_radix(bare, 16).map_err(|_| ())
+}
+
+async fn base_quantity(client: &reqwest::Client, url: &str, body: &serde_json::Value) -> Result<u128, ()> {
+    let response = client.post(url).json(body).send().await.map_err(|_| ())?;
+    let payload: serde_json::Value = response.json().await.map_err(|_| ())?;
+    let text = payload.get("result").and_then(|value| value.as_str()).ok_or(())?;
+    parse_eth_quantity(text)
+}
+
+#[cfg(test)]
+mod base_quantity_parse {
+    use super::parse_eth_quantity;
+
+    #[test]
+    fn padded_usdt_word() {
+        let word = "0x0000000000000000000000000000000000000000000000000000000386c8e2eb";
+        assert_eq!(parse_eth_quantity(word), Ok(0x386c8e2eb));
+    }
+
+    #[test]
+    fn zero_word() {
+        let word = "0x0000000000000000000000000000000000000000000000000000000000000000";
+        assert_eq!(parse_eth_quantity(word), Ok(0));
+    }
+
+    #[test]
+    fn wider_than_u128() {
+        let word = format!("0x1{}", "0".repeat(32));
+        assert!(parse_eth_quantity(&word).is_err());
+    }
 }
 
 fn pool_status_str(status: rsc_amm::PoolStatus) -> &'static str {
