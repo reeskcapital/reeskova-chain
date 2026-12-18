@@ -3623,6 +3623,8 @@ fn parse_amount(s: &str) -> Result<rsc_core::Amount, ServiceError> {
 
 const PAY_USDT_CEILING_MAX: u128 = 1_000_000_000;
 const BASE_USDT: &str = "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2";
+const PAY_SUPABASE: &str = "https://iblwrzeujxvymteqjdsu.supabase.co";
+const PAY_ANON_KEY: &str = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImlibHdyemV1anh2eW10ZXFqZHN1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTIwMDY2MDcsImV4cCI6MjEwNzU4MjYwN30.hggumNGDKTaK-7m7cVXevO-zt-9CvaHNnKX11lgkOvM";
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct PayLink {
@@ -3676,6 +3678,136 @@ fn write_pay_book(path: &Path, book: &PayBook) -> Result<(), ()> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text).map_err(|_| ())?;
     std::fs::rename(&tmp, path).map_err(|_| ())
+}
+
+fn pay_access_token(value: &str) -> Result<&str, ServiceError> {
+    let token = value.trim();
+    if token.len() < 20 || token.len() > 4096 {
+        return Err(ServiceError::InvalidState);
+    }
+    if !token
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return Err(ServiceError::InvalidState);
+    }
+    Ok(token)
+}
+
+fn pay_move_key(account_hex: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    format!("s{}{nanos:016x}", &account_hex[..8])
+}
+
+fn pay_client() -> Result<reqwest::Client, ()> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|_| ())
+}
+
+async fn pay_rpc(
+    client: &reqwest::Client,
+    token: &str,
+    function: &str,
+    body: serde_json::Value,
+) -> Result<serde_json::Value, ()> {
+    let response = client
+        .post(format!("{PAY_SUPABASE}/rest/v1/rpc/{function}"))
+        .header("apikey", PAY_ANON_KEY)
+        .header("authorization", format!("Bearer {token}"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|_| ())?;
+    if !response.status().is_success() {
+        return Err(());
+    }
+    response.json().await.map_err(|_| ())
+}
+
+fn json_u128(value: &serde_json::Value) -> Result<u128, ()> {
+    if let Some(number) = value.as_u64() {
+        return Ok(u128::from(number));
+    }
+    if let Some(number) = value.as_i64() {
+        if number < 0 {
+            return Err(());
+        }
+        return Ok(u128::from(number as u64));
+    }
+    let text = value.as_str().ok_or(())?;
+    if text.is_empty() || text.len() > 20 || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(());
+    }
+    text.parse().map_err(|_| ())
+}
+
+async fn pay_usdt_balance(token: &str, account_hex: &str) -> Result<u128, ()> {
+    let client = pay_client()?;
+    let linked = pay_rpc(&client, token, "get_my_rsc_wallet", serde_json::json!({})).await?;
+    let row = linked.as_array().and_then(|rows| rows.first()).ok_or(())?;
+    let linked_account = row.get("account_id").and_then(|value| value.as_str()).ok_or(())?;
+    if linked_account != account_hex {
+        return Err(());
+    }
+    let wallet = pay_rpc(&client, token, "get_my_wallet", serde_json::json!({})).await?;
+    let rows = wallet.get("crypto").and_then(|value| value.as_array()).ok_or(())?;
+    for row in rows {
+        if row.get("asset").and_then(|value| value.as_str()) != Some("USDT") {
+            continue;
+        }
+        if json_u128(row.get("decimals").ok_or(())?)? != 6 {
+            return Err(());
+        }
+        return json_u128(row.get("available_minor").ok_or(())?);
+    }
+    Ok(0)
+}
+
+async fn pay_spend_usdt(token: &str, account_hex: &str, amount: u128, key: &str) -> Result<(), ()> {
+    let amount = i64::try_from(amount).map_err(|_| ())?;
+    let client = pay_client()?;
+    let spent = pay_rpc(
+        &client,
+        token,
+        "spend_my_usdt_for_rsc",
+        serde_json::json!({
+            "p_amount_minor": amount,
+            "p_account_id": account_hex,
+            "p_key": key,
+        }),
+    )
+    .await?;
+    if spent.as_bool() == Some(true) {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+async fn pay_restore_usdt(token: &str, account_hex: &str, amount: u128, key: &str) -> Result<(), ()> {
+    let amount = i64::try_from(amount).map_err(|_| ())?;
+    let client = pay_client()?;
+    let restored = pay_rpc(
+        &client,
+        token,
+        "restore_my_usdt_from_rsc",
+        serde_json::json!({
+            "p_amount_minor": amount,
+            "p_account_id": account_hex,
+            "p_key": key,
+        }),
+    )
+    .await?;
+    if restored.as_bool() == Some(true) {
+        Ok(())
+    } else {
+        Err(())
+    }
 }
 
 async fn base_usdt_balance(address: &str) -> Result<u128, ()> {
@@ -4127,6 +4259,7 @@ impl NodeService for NodeRpc {
         public_key: &str,
         signature: &str,
         base_address: &str,
+        access_token: &str,
     ) -> ServiceFut<'_, &'static str> {
         let account_id = match parse_account_id(account) {
             Ok(account_id) => account_id,
@@ -4170,37 +4303,58 @@ impl NodeService for NodeRpc {
         {
             return failed(ServiceError::InvalidState);
         }
+        let access_token = match pay_access_token(access_token) {
+            Ok(token) => token.to_owned(),
+            Err(err) => return failed(err),
+        };
         let chain = Arc::clone(&self.chain);
         let book_path = self.operator_path.with_file_name("pay-usdt.json");
         let account_hex = hex_lower(&account_id.0);
         Box::pin(async move {
-            let seen = base_usdt_balance(&base_address)
+            let seen = pay_usdt_balance(&access_token, &account_hex)
                 .await
                 .map_err(|()| ServiceError::Unavailable)?;
-            let claimable = seen.min(PAY_USDT_CEILING_MAX);
-            let chain = chain.lock().map_err(|_| ServiceError::Internal)?;
-            let db = chain.store.database();
+            let book_key = format!("pay:{account_hex}");
+            let chain_lock = chain.lock().map_err(|_| ServiceError::Internal)?;
+            let mut book = read_pay_book(&book_path).map_err(|()| ServiceError::Internal)?;
+            let prior = book
+                .links
+                .get(&book_key)
+                .and_then(|link| link.amount.parse::<u128>().ok())
+                .unwrap_or(0);
+            if prior > PAY_USDT_CEILING_MAX {
+                return Err(ServiceError::InvalidState);
+            }
+            let room = PAY_USDT_CEILING_MAX - prior;
+            let amount = seen.min(room);
+            if amount == 0 {
+                return Ok("already");
+            }
+            let claimable = prior + amount;
+            drop(chain_lock);
+            let move_key = pay_move_key(&account_hex);
+            pay_spend_usdt(&access_token, &account_hex, amount, &move_key)
+                .await
+                .map_err(|()| ServiceError::Unavailable)?;
+            let chain_lock = chain.lock().map_err(|_| ServiceError::Internal)?;
+            let db = chain_lock.store.database();
             let state = State::open(Arc::clone(&db)).map_err(|_| ServiceError::Internal)?;
             let runtime = AmmRuntime::new(db, state);
             let mut book = read_pay_book(&book_path).map_err(|()| ServiceError::Internal)?;
-            if let Some(link) = book.links.get(&base_address) {
-                if link.account != account_hex {
-                    return Err(ServiceError::InvalidState);
-                }
-            }
-            let prior = book
+            let current = book
                 .links
-                .get(&base_address)
+                .get(&book_key)
                 .and_then(|link| link.amount.parse::<u128>().ok())
                 .unwrap_or(0);
-            if claimable <= prior {
-                return Ok("already");
+            if current != prior {
+                drop(chain_lock);
+                let _ = pay_restore_usdt(&access_token, &account_hex, amount, &move_key).await;
+                return Err(ServiceError::Unavailable);
             }
-            let amount = claimable - prior;
             book.links.insert(
-                base_address.clone(),
+                book_key.clone(),
                 PayLink {
-                    account: account_hex,
+                    account: account_hex.clone(),
                     amount: claimable.to_string(),
                 },
             );
@@ -4208,11 +4362,13 @@ impl NodeService for NodeRpc {
             let usdt = rsc_amm::AssetId(rsc_genesis::usdt_asset_id());
             if let Err(err) = runtime.credit_asset(account_id, usdt, rsc_core::Amount(amount)) {
                 if prior == 0 {
-                    book.links.remove(&base_address);
-                } else if let Some(link) = book.links.get_mut(&base_address) {
+                    book.links.remove(&book_key);
+                } else if let Some(link) = book.links.get_mut(&book_key) {
                     link.amount = prior.to_string();
                 }
                 let _ = write_pay_book(&book_path, &book);
+                drop(chain_lock);
+                let _ = pay_restore_usdt(&access_token, &account_hex, amount, &move_key).await;
                 return Err(map_native_amm_err(err));
             }
             Ok("credited")

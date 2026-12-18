@@ -325,6 +325,23 @@ impl AmmRuntime {
         Ok(())
     }
 
+    /// Quita saldo de usuario en `rsc-assets`. Sirve para deshacer un ingreso que Pay no pudo gastar.
+    pub fn debit_asset(
+        &self,
+        account: AccountId,
+        asset: crate::types::AssetId,
+        amount: Amount,
+    ) -> Result<(), NativeAmmError> {
+        let mut assets = AssetLedger::load(&self.db).map_err(|_| NativeAmmError::Storage)?;
+        assets
+            .debit(account, crate::native::bridge::assets_asset_id(asset), amount)
+            .map_err(crate::native::bridge::map_assets_err)?;
+        let mut batch = StorageBatch::new();
+        assets.stage(&mut batch);
+        self.db.write(batch).map_err(|_| NativeAmmError::Storage)?;
+        Ok(())
+    }
+
     /// Registra un activo en el ledger autoritativo.
     pub fn register_asset(
         &self,

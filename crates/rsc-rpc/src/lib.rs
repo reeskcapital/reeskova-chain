@@ -597,14 +597,15 @@ pub trait NodeService: Send + Sync {
         Box::pin(async { Err(ServiceError::Unavailable) })
     }
 
-    /// Anota en el ledger el USDT que la propia cadena leyó en Base.
-    /// La firma es de la cuenta `rsc…`. No hay token de operador.
+    /// Anota en el ledger el USDT que la cadena leyó en la cuenta Pay.
+    /// La firma es de la cuenta `rsc…`. La sesión es del usuario, no un secreto de operador.
     fn claim_pay_deposit(
         &self,
         _account: &str,
         _public_key: &str,
         _signature: &str,
         _base_address: &str,
+        _access_token: &str,
     ) -> ServiceFut<'_, &'static str> {
         Box::pin(async { Err(ServiceError::Unavailable) })
     }

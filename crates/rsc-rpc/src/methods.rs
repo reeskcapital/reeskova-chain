@@ -239,19 +239,29 @@ async fn rsc_link_node_wallet(ctx: &RpcContext, params: Option<&Value>) -> Resul
     serde_json::to_value(link).map_err(|_| RpcError::InternalError)
 }
 
-/// `rsc_claimPayDeposit` — la cadena lee el USDT de Base y lo anota en el ledger.
-/// Params: `{ "account", "public_key", "signature", "base_address" }`.
+/// `rsc_claimPayDeposit` — la cadena lee el USDT de la cuenta Pay y lo anota en el ledger.
+/// Params: `{ "account", "public_key", "signature", "base_address", "access_token" }`.
 /// `amount` no lo manda la app. La firma la hace la cuenta `rsc…`.
 async fn rsc_claim_pay_deposit(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
     let map = named_params(params)?;
-    reject_unknown_keys(map, &["account", "public_key", "signature", "base_address"])?;
+    reject_unknown_keys(
+        map,
+        &[
+            "account",
+            "public_key",
+            "signature",
+            "base_address",
+            "access_token",
+        ],
+    )?;
     let account = require_string(map, "account")?;
     let public_key = require_string(map, "public_key")?;
     let signature = require_string(map, "signature")?;
     let base_address = require_string(map, "base_address")?;
+    let access_token = require_string(map, "access_token")?;
     let status = ctx
         .node
-        .claim_pay_deposit(account, public_key, signature, base_address)
+        .claim_pay_deposit(account, public_key, signature, base_address, access_token)
         .await
         .map_err(map_service_error)?;
     Ok(serde_json::json!({ "status": status }))
