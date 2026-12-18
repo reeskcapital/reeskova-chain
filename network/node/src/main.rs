@@ -4336,40 +4336,45 @@ impl NodeService for NodeRpc {
             pay_spend_usdt(&access_token, &account_hex, amount, &move_key)
                 .await
                 .map_err(|()| ServiceError::Unavailable)?;
-            let chain_lock = chain.lock().map_err(|_| ServiceError::Internal)?;
-            let db = chain_lock.store.database();
-            let state = State::open(Arc::clone(&db)).map_err(|_| ServiceError::Internal)?;
-            let runtime = AmmRuntime::new(db, state);
-            let mut book = read_pay_book(&book_path).map_err(|()| ServiceError::Internal)?;
-            let current = book
-                .links
-                .get(&book_key)
-                .and_then(|link| link.amount.parse::<u128>().ok())
-                .unwrap_or(0);
-            if current != prior {
-                drop(chain_lock);
-                let _ = pay_restore_usdt(&access_token, &account_hex, amount, &move_key).await;
-                return Err(ServiceError::Unavailable);
-            }
-            book.links.insert(
-                book_key.clone(),
-                PayLink {
-                    account: account_hex.clone(),
-                    amount: claimable.to_string(),
-                },
-            );
-            write_pay_book(&book_path, &book).map_err(|()| ServiceError::Internal)?;
-            let usdt = rsc_amm::AssetId(rsc_genesis::usdt_asset_id());
-            if let Err(err) = runtime.credit_asset(account_id, usdt, rsc_core::Amount(amount)) {
-                if prior == 0 {
-                    book.links.remove(&book_key);
-                } else if let Some(link) = book.links.get_mut(&book_key) {
-                    link.amount = prior.to_string();
+            let credited = {
+                let chain_lock = chain.lock().map_err(|_| ServiceError::Internal)?;
+                let db = chain_lock.store.database();
+                let state = State::open(Arc::clone(&db)).map_err(|_| ServiceError::Internal)?;
+                let runtime = AmmRuntime::new(db, state);
+                let mut book = read_pay_book(&book_path).map_err(|()| ServiceError::Internal)?;
+                let current = book
+                    .links
+                    .get(&book_key)
+                    .and_then(|link| link.amount.parse::<u128>().ok())
+                    .unwrap_or(0);
+                if current != prior {
+                    Err(ServiceError::Unavailable)
+                } else {
+                    book.links.insert(
+                        book_key.clone(),
+                        PayLink {
+                            account: account_hex.clone(),
+                            amount: claimable.to_string(),
+                        },
+                    );
+                    write_pay_book(&book_path, &book).map_err(|_| ServiceError::Internal)?;
+                    let usdt = rsc_amm::AssetId(rsc_genesis::usdt_asset_id());
+                    if let Err(err) = runtime.credit_asset(account_id, usdt, rsc_core::Amount(amount)) {
+                        if prior == 0 {
+                            book.links.remove(&book_key);
+                        } else if let Some(link) = book.links.get_mut(&book_key) {
+                            link.amount = prior.to_string();
+                        }
+                        let _ = write_pay_book(&book_path, &book);
+                        Err(map_native_amm_err(err))
+                    } else {
+                        Ok("credited")
+                    }
                 }
-                let _ = write_pay_book(&book_path, &book);
-                drop(chain_lock);
+            };
+            if let Err(err) = credited {
                 let _ = pay_restore_usdt(&access_token, &account_hex, amount, &move_key).await;
-                return Err(map_native_amm_err(err));
+                return Err(err);
             }
             Ok("credited")
         })
