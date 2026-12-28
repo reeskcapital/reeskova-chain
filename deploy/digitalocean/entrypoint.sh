@@ -3,7 +3,7 @@
 set -eu
 
 HOST="${RSC_PUBLIC_HOST:-rpc.reeskova-chain.xyz}"
-PUBLIC="http://${HOST}"
+PUBLIC="https://${HOST}"
 
 if [ -z "${RSC_PUBLIC_IP:-}" ]; then
     RSC_PUBLIC_IP="$(curl -4 -fsS --max-time 8 https://ifconfig.me || true)"
@@ -28,6 +28,9 @@ export RSC_GATEWAY_BIND=0.0.0.0:8544
 export RSC_GATEWAY_RPC_BACKEND=http://127.0.0.1:8545
 export RSC_GATEWAY_MOBILE_BACKEND=http://127.0.0.1:8546
 export RSC_GATEWAY_COMMUNITY_BACKEND=http://127.0.0.1:8547
+# Caddy corre en otro contenedor de la red de Docker: su X-Forwarded-For es el cliente real.
+export RSC_GATEWAY_TRUST_PRIVATE_PROXY=1
+export RSC_GATEWAY_SECRETS_NEED_TLS=1
 export RSC_BLOCK_PRODUCER=1
 
 mkdir -p /data/chain /data/logs

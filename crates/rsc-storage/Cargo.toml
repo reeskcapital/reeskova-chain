@@ -8,7 +8,8 @@ license = "MIT"
 publish = false
 
 [dependencies]
-rocksdb = { version = "=0.25.0", default-features = false, features = ["zstd"] }
+# bindgen-runtime: wasmer (rsc-contracts) activa la carga dinámica de libclang en clang-sys.
+rocksdb = { version = "=0.25.0", default-features = false, features = ["zstd", "bindgen-runtime"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "1.0"

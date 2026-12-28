@@ -4,26 +4,27 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Wallet de prueba · RSC public testnet</title>
-  <link rel="stylesheet" href="explorer.css?v=3">
+  <link rel="icon" href="favicon.png" type="image/png">
+  <link rel="stylesheet" href="explorer.css?v=5">
 </head>
 <body>
   <header class="top">
     <div class="brand">
-      <a class="mark" href="index.html">Reeskova</a>
-      <p class="brand-note" id="network">public testnet</p>
+      <a class="mark" href="index.html"><img class="coin" src="rsk-logo.png" width="42" height="42" alt="Logo de RSK">Reeskova</a>
+      <p class="brand-note" id="network">public testnet · moneda RSK</p>
       <p class="note" id="notice"></p>
-      <a href="index.html">Explorador</a>
+      <a href="index.html">Explorador</a> · <a href="tokens.html">Tokens</a>
     </div>
   </header>
   <main>
     <section class="panel">
       <h2>Cuenta de prueba</h2>
       <p class="note">Las unidades son de testnet. No se pueden cambiar por dinero.</p>
-      <p><button id="create" type="button">Crear en el nodo</button></p>
+      <p><button id="create" type="button">Crear en este navegador</button></p>
       <label>Cuenta (hex)<br><input id="account" spellcheck="false" autocomplete="off"></label>
       <label>Clave de firma (hex, solo en este navegador)<br><input id="key" spellcheck="false" autocomplete="off"></label>
       <p><button id="refresh" type="button">Consultar saldo</button></p>
-      <p id="balance" class="note">Saldo: —</p>
+      <p id="balance" class="note balance-line"><img class="coin coin-sm" src="rsk-logo.png" width="28" height="28" alt="RSK"><span>Saldo: —</span></p>
     </section>
     <section class="panel">
       <h2>Enviar</h2>
@@ -35,6 +36,7 @@
   </main>
   <footer class="foot"><span id="api-note"></span></footer>
   <script src="net.js?v=4"></script>
-  <script src="wallet.js?v=2"></script>
+  <script src="wallet-local.js?v=1"></script>
+  <script src="wallet.js?v=4"></script>
 </body>
 </html>

@@ -8,7 +8,7 @@ use crate::types::{AssetId, FeeBps, LpShares, PoolId};
 use rsc_assets::{native_asset_id, AssetLedger, AssetMetadata};
 use rsc_core::{AccountId, Amount, BlockHeight, Hash};
 use rsc_crypto::PrivateKey;
-use rsc_ledger::{Transaction, TransactionPayload, TRANSACTION_VERSION_V1};
+use rsc_ledger::{Transaction, TransactionPayload, TRANSACTION_VERSION_V2};
 use rsc_state::{derive_account_id, GenesisAccount, State};
 use rsc_storage::{DatabaseConfig, RscDatabase};
 use std::sync::Arc;
@@ -186,7 +186,21 @@ fn create_pool_add_liquidity_swap_persist_restart() {
         6,
     )
     .unwrap_err();
-    assert!(matches!(err, NativeAmmError::State(_)));
+    // El replay se corta antes de tocar saldos: el id de la operación ya está marcado.
+    assert!(
+        matches!(
+            err,
+            NativeAmmError::Amm(crate::AmmError::DuplicateOperation)
+        ),
+        "{err:?}"
+    );
+    let nonce = runtime
+        .state()
+        .get_account(&account.into())
+        .unwrap()
+        .unwrap()
+        .nonce();
+    assert_eq!(nonce, 4);
 }
 
 #[test]
@@ -671,9 +685,93 @@ fn open_collateral_pool_prices_one_rsk_as_one_usdt() {
 #[test]
 fn native_asset_id_stable() {
     assert_eq!(native_asset_id(), native_asset_id());
-    let mut ledger = AssetLedger::with_native();
+    let ledger = AssetLedger::with_native();
     assert!(ledger.is_registered(&native_asset_id()));
     let _ = AssetMetadata::new(18, "RSK");
+}
+
+fn asset_ctx(new_version: u64) -> BlockContext {
+    BlockContext {
+        height: BlockHeight(new_version),
+        new_state_version: new_version,
+    }
+}
+
+#[test]
+fn asset_transfer_moves_balance_and_consumes_nonce_atomically() {
+    let (_dir, runtime, sk, account) = open_runtime();
+    let (a, _) = asset_pair();
+    let friend = AccountId([0x77; 32]);
+    let tx = crate::sign_asset_transfer_tx(account, 0, a.0 .0, friend, 250_000, &sk).unwrap();
+    assert_eq!(tx.version, rsc_ledger::TRANSACTION_VERSION_V2);
+    runtime
+        .execute_transaction(&tx, &sk.public_key(), asset_ctx(2))
+        .unwrap();
+
+    let assets = runtime.load_assets().unwrap();
+    let a_id = rsc_assets::AssetId(a.0);
+    assert_eq!(assets.balance_of(&account, &a_id), Amount(750_000));
+    assert_eq!(assets.balance_of(&friend, &a_id), Amount(250_000));
+    // El otro activo del emisor no se toca.
+    let b_id = rsc_assets::AssetId(asset_pair().1 .0);
+    assert_eq!(assets.balance_of(&account, &b_id), Amount(1_000_000));
+
+    // El nonce se consumió: repetir la misma transacción falla y no mueve nada.
+    assert!(runtime
+        .execute_transaction(&tx, &sk.public_key(), asset_ctx(3))
+        .is_err());
+    let again = runtime.load_assets().unwrap();
+    assert_eq!(again.balance_of(&account, &a_id), Amount(750_000));
+    assert_eq!(again.balance_of(&friend, &a_id), Amount(250_000));
+}
+
+#[test]
+fn asset_transfer_with_insufficient_balance_changes_nothing() {
+    let (_dir, runtime, sk, account) = open_runtime();
+    let (a, _) = asset_pair();
+    let friend = AccountId([0x78; 32]);
+    let tx = crate::sign_asset_transfer_tx(account, 0, a.0 .0, friend, 1_000_001, &sk).unwrap();
+    assert!(runtime
+        .execute_transaction(&tx, &sk.public_key(), asset_ctx(2))
+        .is_err());
+    let assets = runtime.load_assets().unwrap();
+    let a_id = rsc_assets::AssetId(a.0);
+    assert_eq!(assets.balance_of(&account, &a_id), Amount(1_000_000));
+    assert_eq!(assets.balance_of(&friend, &a_id), Amount(0));
+    // El nonce no avanzó: la siguiente transferencia válida usa el 0.
+    let ok = crate::sign_asset_transfer_tx(account, 0, a.0 .0, friend, 10, &sk).unwrap();
+    runtime
+        .execute_transaction(&ok, &sk.public_key(), asset_ctx(2))
+        .unwrap();
+}
+
+#[test]
+fn asset_transfer_of_an_unregistered_asset_is_rejected() {
+    let (_dir, runtime, sk, account) = open_runtime();
+    let tx =
+        crate::sign_asset_transfer_tx(account, 0, [0xEE; 32], AccountId([1; 32]), 5, &sk).unwrap();
+    assert!(runtime
+        .execute_transaction(&tx, &sk.public_key(), asset_ctx(2))
+        .is_err());
+}
+
+#[test]
+fn asset_transfer_signed_by_another_key_does_not_validate() {
+    let (_dir, runtime, _sk, account) = open_runtime();
+    let (a, _) = asset_pair();
+    let thief = PrivateKey::from_bytes(&[9u8; 32]).unwrap();
+    // La cuenta es la de la víctima, la firma es del ladrón.
+    let tx =
+        crate::sign_asset_transfer_tx(account, 0, a.0 .0, AccountId([5; 32]), 100, &thief).unwrap();
+    let victim_key = PrivateKey::from_bytes(&[7u8; 32]).unwrap();
+    assert!(runtime
+        .execute_transaction(&tx, &victim_key.public_key(), asset_ctx(2))
+        .is_err());
+    let assets = runtime.load_assets().unwrap();
+    assert_eq!(
+        assets.balance_of(&account, &rsc_assets::AssetId(a.0)),
+        Amount(1_000_000)
+    );
 }
 
 #[test]
@@ -683,8 +781,9 @@ fn ledger_amm_payload_roundtrip() {
         pool_id: PoolId(Hash([1; 32])),
     };
     let tx = sign_amm_tx(AccountId([2; 32]), 0, &instr, &sk).unwrap();
-    assert_eq!(tx.version, TRANSACTION_VERSION_V1);
-    let restored = Transaction::from_canonical_bytes(&tx.canonical_bytes()).unwrap();
+    assert_eq!(tx.version, TRANSACTION_VERSION_V2);
+    let wire = tx.canonical_bytes_with_key(&sk.public_key()).unwrap();
+    let restored = Transaction::from_canonical_bytes(&wire).unwrap();
     assert_eq!(restored, tx);
     match restored.payload {
         TransactionPayload::Amm { instruction } => {

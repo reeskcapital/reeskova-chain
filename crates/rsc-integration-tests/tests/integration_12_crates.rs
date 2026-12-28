@@ -697,6 +697,10 @@ impl NodeService for View {
             sync_status: "ready".into(),
             latest_height: self.persisted.height,
             latest_block_hash: encode_hex(&self.persisted.block_hash),
+            currency_name: rsc_rpc::NATIVE_CURRENCY_NAME.into(),
+            currency_symbol: rsc_rpc::NATIVE_CURRENCY_SYMBOL.into(),
+            currency_decimals: rsc_rpc::NATIVE_CURRENCY_DECIMALS,
+            currency_logo: rsc_rpc::NATIVE_CURRENCY_LOGO.into(),
         };
         Box::pin(async move { Ok(info) })
     }

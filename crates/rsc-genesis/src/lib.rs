@@ -770,6 +770,23 @@ pub fn usdt_asset_id() -> Hash {
     Hash(*hash(DOMAIN_USDT_ASSET).as_bytes())
 }
 
+/// Dominio de los activos de Reeskova Pay (fiat tokenizado y otras monedas).
+const DOMAIN_PAY_ASSET: &[u8] = b"RSC-ASSETS-PAY/V1\0";
+
+/// Monedas que el nodo registra al arrancar para Reeskova Pay: símbolo y decimales.
+///
+/// El USDT y el RSK ya existen con su propio identificador (`usdt_asset_id`,
+/// `typed_native_asset_id`). Estas son las demás: reales, dólares, USDC y BTC.
+pub const PAY_ASSETS: [(&str, u8); 4] = [("BRL", 2), ("USD", 2), ("USDC", 6), ("BTC", 8)];
+
+/// Identificador de una moneda de Pay: `SHA-256(RSC-ASSETS-PAY/V1\\0 || símbolo)`.
+pub fn pay_asset_id(symbol: &str) -> Hash {
+    let mut preimage = Vec::with_capacity(DOMAIN_PAY_ASSET.len() + symbol.len());
+    preimage.extend_from_slice(DOMAIN_PAY_ASSET);
+    preimage.extend_from_slice(symbol.as_bytes());
+    Hash(*hash(&preimage).as_bytes())
+}
+
 impl core::fmt::Debug for GenesisHash {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "GenesisHash({})", encode_hex(self.0.as_bytes()))
@@ -1019,6 +1036,19 @@ mod tests {
             "0xabb80a64de42e782fac9a27d5322024054e3bb9980f95acf50e435b9a5111209"
         );
         assert_ne!(usdt_asset_id(), typed_native_asset_id());
+    }
+
+    #[test]
+    fn pay_asset_ids_are_stable_distinct_and_not_the_existing_ones() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (symbol, _) in PAY_ASSETS {
+            let id = pay_asset_id(symbol);
+            assert_eq!(id, pay_asset_id(symbol));
+            assert_ne!(id, usdt_asset_id());
+            assert_ne!(id, typed_native_asset_id());
+            assert!(seen.insert(id), "id repetido para {symbol}");
+        }
+        assert_eq!(seen.len(), PAY_ASSETS.len());
     }
 
     #[test]

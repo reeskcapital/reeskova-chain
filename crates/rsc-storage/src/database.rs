@@ -1,9 +1,10 @@
 //! Base de bytes, column families y lotes atómicos. RocksDB queda encapsulado aquí.
 
 use rocksdb::{
-    ColumnFamilyDescriptor, DBWithThreadMode, IteratorMode, MultiThreaded, Options, WriteBatch,
-    WriteOptions,
+    ColumnFamilyDescriptor, DBWithThreadMode, IteratorMode, MultiThreaded, Options,
+    SnapshotWithThreadMode, WriteBatch, WriteOptions,
 };
+use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -208,7 +209,36 @@ pub struct RscDatabase {
     path: PathBuf,
 }
 
+/// Vista inmutable en un instante de [`RscDatabase`].
+///
+/// Las escrituras posteriores sobre la base no cambian lo que lee esta vista.
+pub struct DatabaseSnapshot<'a> {
+    db: &'a RscDatabase,
+    snap: SnapshotWithThreadMode<'a, Db>,
+}
+
+impl DatabaseSnapshot<'_> {
+    /// Lee una clave tal como estaba al abrir la vista.
+    pub fn get(&self, cf: ColumnFamily, key: &[u8]) -> Result<Option<StorageValue>, StorageError> {
+        reject_empty_key(key)?;
+        let handle = self.db.cf(cf)?;
+        let value = self
+            .snap
+            .get_cf(&handle, key)
+            .map_err(StorageError::backend)?;
+        Ok(value.map(StorageValue))
+    }
+}
+
 impl RscDatabase {
+    /// Vista física consistente de solo lectura.
+    pub fn read_snapshot(&self) -> DatabaseSnapshot<'_> {
+        DatabaseSnapshot {
+            db: self,
+            snap: self.db.snapshot(),
+        }
+    }
+
     /// Abre o crea la base en `path`.
     ///
     /// Una base nueva recibe metadata V1. Una base existente se valida y no se repara.
@@ -312,6 +342,53 @@ impl RscDatabase {
         Ok(out)
     }
 
+    /// Primer par dentro de `[lower, upper]` en el sentido pedido, sin cargar el rango.
+    ///
+    /// `reverse = false` devuelve la clave menor; `reverse = true`, la mayor.
+    pub fn seek(
+        &self,
+        cf: ColumnFamily,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        reverse: bool,
+    ) -> Result<Option<(StorageKey, StorageValue)>, StorageError> {
+        let handle = self.cf(cf)?;
+        let mode = match (reverse, lower, upper) {
+            (false, Bound::Unbounded, _) => IteratorMode::Start,
+            (false, Bound::Included(key) | Bound::Excluded(key), _) => {
+                IteratorMode::From(key, rocksdb::Direction::Forward)
+            }
+            (true, _, Bound::Unbounded) => IteratorMode::End,
+            (true, _, Bound::Included(key) | Bound::Excluded(key)) => {
+                IteratorMode::From(key, rocksdb::Direction::Reverse)
+            }
+        };
+        for item in self.db.iterator_cf(&handle, mode) {
+            let (key, value) = item.map_err(StorageError::backend)?;
+            let below_lower = match lower {
+                Bound::Unbounded => false,
+                Bound::Included(bound) => &*key < bound,
+                Bound::Excluded(bound) => &*key <= bound,
+            };
+            let above_upper = match upper {
+                Bound::Unbounded => false,
+                Bound::Included(bound) => &*key > bound,
+                Bound::Excluded(bound) => &*key >= bound,
+            };
+            match (reverse, below_lower, above_upper) {
+                (false, true, _) | (true, _, true) => continue,
+                (false, false, true) | (true, true, false) => return Ok(None),
+                (_, false, false) => {
+                    return Ok(Some((
+                        StorageKey(key.into_vec()),
+                        StorageValue(value.into_vec()),
+                    )))
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Número de `put`, `delete` y `write` confirmados por esta instancia.
     pub fn commit_count(&self) -> u64 {
         self.commits.load(Ordering::SeqCst)
@@ -321,7 +398,8 @@ impl RscDatabase {
         &self.db
     }
 
-    pub(crate) fn path(&self) -> &Path {
+    /// Directorio de la base.
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
@@ -658,5 +736,32 @@ mod tests {
             keys,
             vec![b"a".as_slice(), b"m".as_slice(), b"z".as_slice()]
         );
+    }
+
+    #[test]
+    fn seek_respects_bounds_and_direction() {
+        let (_dir, db) = open_tmp();
+        let mut batch = StorageBatch::new();
+        for key in [b"b", b"d", b"f"] {
+            batch.put(ColumnFamily::Blocks, key, key);
+        }
+        db.write(batch).unwrap();
+        let first = |lower: Bound<&[u8]>, upper: Bound<&[u8]>, reverse: bool| {
+            db.seek(ColumnFamily::Blocks, lower, upper, reverse)
+                .unwrap()
+                .map(|(key, _)| key.as_bytes().to_vec())
+        };
+        use Bound::{Excluded, Included, Unbounded};
+        assert_eq!(first(Unbounded, Unbounded, false), Some(b"b".to_vec()));
+        assert_eq!(first(Unbounded, Unbounded, true), Some(b"f".to_vec()));
+        assert_eq!(first(Included(b"b"), Unbounded, false), Some(b"b".to_vec()));
+        assert_eq!(first(Excluded(b"b"), Unbounded, false), Some(b"d".to_vec()));
+        assert_eq!(first(Included(b"c"), Excluded(b"d"), false), None);
+        assert_eq!(first(Unbounded, Included(b"f"), true), Some(b"f".to_vec()));
+        assert_eq!(first(Unbounded, Excluded(b"f"), true), Some(b"d".to_vec()));
+        assert_eq!(first(Unbounded, Excluded(b"e"), true), Some(b"d".to_vec()));
+        assert_eq!(first(Excluded(b"d"), Excluded(b"f"), true), None);
+        assert_eq!(first(Included(b"g"), Unbounded, false), None);
+        assert_eq!(first(Unbounded, Excluded(b"a"), true), None);
     }
 }

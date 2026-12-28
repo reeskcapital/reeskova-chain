@@ -12,6 +12,7 @@ members = [
     "crates/rsc-consensus",
     "crates/rsc-rpc",
     "crates/rsc-execution",
+    "crates/rsc-contracts",
     "crates/rsc-p2p",
     "crates/rsc-bridge",
     "crates/rsc-integration-tests",
@@ -25,7 +26,22 @@ members = [
     "network/validator",
     "network/mobile-node",
     "network/community-node",
+    "contracts/rsc-p2p-escrow",
+    "contracts/rsc-token",
+    "contracts/rsc-token-factory",
+    "contracts/rsc-nft",
+    "contracts/rsc-rwa-token",
+    "crates/rsc-cli",
 ]
+
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+overflow-checks = true
+strip = true
 
 [workspace.package]
 version = "0.1.0"

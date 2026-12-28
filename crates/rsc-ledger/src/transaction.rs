@@ -12,8 +12,16 @@ use rsc_crypto::{
 };
 use thiserror::Error;
 
-/// Única versión de transacción que [`Transaction::validate`] acepta.
+/// Versión histórica. No lleva la clave pública en el cable, así que el nodo no
+/// puede comprobar su firma. Solo se lee, no se admite en la red.
 pub const TRANSACTION_VERSION_V1: u32 = 1;
+
+/// Versión con clave pública en el cable: `cuerpo || clave (32) || firma (64)`.
+/// El nodo comprueba que la clave es la dueña de `sender` y que la firma es válida.
+pub const TRANSACTION_VERSION_V2: u32 = 2;
+
+const WIRE_KEY_LEN: usize = 32;
+const WIRE_SIGNATURE_LEN: usize = 64;
 
 /// Dominio del identificador. No es el sobre de firma de `CryptoDomain`.
 const DOMAIN_TRANSACTION_ID: &[u8] = b"RSC-LEDGER-TX-ID\0";
@@ -21,9 +29,16 @@ const DOMAIN_TRANSACTION_ID: &[u8] = b"RSC-LEDGER-TX-ID\0";
 const PAYLOAD_CREATE_ACCOUNT: u8 = 0x01;
 const PAYLOAD_TRANSFER: u8 = 0x02;
 const PAYLOAD_AMM: u8 = 0x03;
+const PAYLOAD_CONTRACT: u8 = 0x04;
+const PAYLOAD_TRANSFER_ASSET: u8 = 0x05;
+const PAYLOAD_ISSUE_ASSET: u8 = 0x06;
+const PAYLOAD_REDEEM_ASSET: u8 = 0x07;
 
 /// Tamaño máximo del cuerpo opaco de una instrucción AMM (bytes canónicos).
 pub const AMM_INSTRUCTION_MAX_LEN: usize = 512;
+
+/// Tamaño máximo del cuerpo opaco de una llamada de contrato.
+pub const CONTRACT_CALL_MAX_LEN: usize = 128 * 1024;
 
 /// Prefijo de un sobre social dentro de un bloque.
 ///
@@ -81,6 +96,49 @@ pub enum TransactionPayload {
     Amm {
         /// Cuerpo canónico de la instrucción.
         instruction: Vec<u8>,
+    },
+    /// Llamada de smart contract (encoding canónico de `rsc_contracts::ContractCall`).
+    ///
+    /// El ledger solo valida longitud y no vaciedad. Gas, fondos, código y
+    /// mensaje los interpreta `rsc-contracts` en el ejecutor.
+    Contract {
+        /// Cuerpo canónico de la llamada.
+        call: Vec<u8>,
+    },
+    /// Transferencia de un activo del ledger multi-activo (`rsc-assets`).
+    ///
+    /// Mueve `amount` del activo `asset` del emisor a `recipient`. El ledger no
+    /// comprueba saldo ni que el activo esté registrado: lo hace el ejecutor.
+    TransferAsset {
+        /// Identificador del activo (32 bytes).
+        asset: [u8; 32],
+        /// Cuenta destino. No se comprueba que exista.
+        recipient: AccountId,
+        /// Importe en unidades mínimas del activo. Cero se rechaza.
+        amount: u128,
+    },
+    /// Emisión de un activo hacia una cuenta. Solo la firma la cuenta emisora.
+    ///
+    /// `reference` evita acreditar dos veces el mismo depósito. El ejecutor
+    /// comprueba que el emisor es el operador guardado en el nodo.
+    IssueAsset {
+        /// Identificador del activo (32 bytes).
+        asset: [u8; 32],
+        /// Cuenta que recibe el saldo.
+        recipient: AccountId,
+        /// Importe en unidades mínimas. Cero se rechaza.
+        amount: u128,
+        /// Clave de idempotencia de 32 bytes.
+        reference: [u8; 32],
+    },
+    /// Retiro: quema saldo de la cuenta emisora para pagarlo fuera de la cadena.
+    RedeemAsset {
+        /// Identificador del activo (32 bytes).
+        asset: [u8; 32],
+        /// Importe en unidades mínimas. Cero se rechaza.
+        amount: u128,
+        /// Clave de idempotencia de 32 bytes.
+        reference: [u8; 32],
     },
 }
 
@@ -201,22 +259,86 @@ impl Transaction {
         out
     }
 
-    /// Recupera una transacción escrita con [`Self::canonical_bytes`].
+    /// Cable de una transacción v2: `cuerpo || clave pública || firma`.
     ///
-    /// No verifica la firma: la [`PublicKey`] no viaja en estos bytes.
-    /// Una longitud distinta de la del payload es [`TransactionError::InvalidEncoding`].
-    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, TransactionError> {
-        const SIGNATURE_LEN: usize = 64;
-        const PREFIX_LEN: usize = 4 + 32 + 8;
-        if bytes.len() < PREFIX_LEN + 1 + SIGNATURE_LEN {
+    /// Solo v2 lleva la clave. La firma debe ser ya la de [`Self::sign`].
+    pub fn canonical_bytes_with_key(&self, public: &PublicKey) -> Result<Vec<u8>, TransactionError> {
+        if self.version != TRANSACTION_VERSION_V2 {
+            return Err(TransactionError::UnsupportedVersion);
+        }
+        let mut out = self.unsigned_body();
+        out.extend_from_slice(&public.to_bytes());
+        out.extend_from_slice(&self.signature.to_bytes());
+        Ok(out)
+    }
+
+    /// Construye y firma una transacción de contrato v2 lista para el cable (`cuerpo || clave || firma`).
+    pub fn signed_contract_v2(
+        sender: AccountId,
+        nonce: u64,
+        call: Vec<u8>,
+        signer: &PrivateKey,
+    ) -> Result<(Self, Vec<u8>), TransactionError> {
+        let mut tx = Self {
+            version: TRANSACTION_VERSION_V2,
+            sender,
+            nonce,
+            payload: TransactionPayload::Contract { call },
+            signature: Signature::from_bytes(&[0u8; 64]).expect("64 zero bytes"),
+        };
+        tx.validate_payload()?;
+        tx.sign(signer)?;
+        let wire = tx.canonical_bytes_with_key(&signer.public_key())?;
+        Ok((tx, wire))
+    }
+
+    /// Clave pública que viaja en un cable v2. `None` para v1.
+    pub fn wire_public_key(bytes: &[u8]) -> Result<Option<PublicKey>, TransactionError> {
+        if wire_version(bytes)? != TRANSACTION_VERSION_V2 {
+            return Ok(None);
+        }
+        let tail = WIRE_KEY_LEN + WIRE_SIGNATURE_LEN;
+        if bytes.len() < tail {
             return Err(TransactionError::InvalidEncoding);
         }
-        let (body, signature_bytes) = bytes.split_at(bytes.len() - SIGNATURE_LEN);
-        let version = u32::from_be_bytes(
-            body[0..4]
-                .try_into()
-                .map_err(|_| TransactionError::InvalidEncoding)?,
-        );
+        let key = &bytes[bytes.len() - tail..bytes.len() - WIRE_SIGNATURE_LEN];
+        PublicKey::from_bytes(key)
+            .map(Some)
+            .map_err(|_| TransactionError::InvalidField)
+    }
+
+    /// Lee un cable v2 y comprueba que lo firmó el dueño de la cuenta.
+    ///
+    /// La clave del cable tiene que derivar `owner` y la firma tiene que cubrir
+    /// el cuerpo. Rechaza v1: no trae clave y no se puede verificar.
+    pub fn from_verified_wire(bytes: &[u8], owner: &KeyId) -> Result<Self, TransactionError> {
+        let public = Self::wire_public_key(bytes)?.ok_or(TransactionError::UnsupportedVersion)?;
+        if public.key_id() != *owner {
+            return Err(TransactionError::InvalidSignature);
+        }
+        let transaction = Self::from_canonical_bytes(bytes)?;
+        transaction.validate(&public)?;
+        Ok(transaction)
+    }
+
+    /// Recupera una transacción escrita con [`Self::canonical_bytes`] o, en v2,
+    /// con [`Self::canonical_bytes_with_key`].
+    ///
+    /// No verifica la firma. Una longitud distinta de la del payload es
+    /// [`TransactionError::InvalidEncoding`].
+    pub fn from_canonical_bytes(bytes: &[u8]) -> Result<Self, TransactionError> {
+        const PREFIX_LEN: usize = 4 + 32 + 8;
+        let version = wire_version(bytes)?;
+        let tail = if version == TRANSACTION_VERSION_V2 {
+            WIRE_KEY_LEN + WIRE_SIGNATURE_LEN
+        } else {
+            WIRE_SIGNATURE_LEN
+        };
+        if bytes.len() < PREFIX_LEN + 1 + tail {
+            return Err(TransactionError::InvalidEncoding);
+        }
+        let (body, _) = bytes.split_at(bytes.len() - tail);
+        let signature_bytes = &bytes[bytes.len() - WIRE_SIGNATURE_LEN..];
         let sender =
             AccountId::from_slice(&body[4..36]).map_err(|_| TransactionError::InvalidField)?;
         let mut nonce_bytes = [0u8; 8];
@@ -252,7 +374,7 @@ impl Transaction {
     /// cero. No decide si `sender` existe, si `recipient` existe, si el nonce
     /// es el actual ni si hay saldo.
     pub fn validate(&self, signer: &PublicKey) -> Result<(), TransactionError> {
-        if self.version != TRANSACTION_VERSION_V1 {
+        if self.version != TRANSACTION_VERSION_V1 && self.version != TRANSACTION_VERSION_V2 {
             return Err(TransactionError::UnsupportedVersion);
         }
         self.validate_payload()?;
@@ -272,6 +394,42 @@ impl Transaction {
             TransactionPayload::Amm { instruction } => {
                 if instruction.is_empty() || instruction.len() > AMM_INSTRUCTION_MAX_LEN {
                     Err(TransactionError::InvalidPayload)
+                } else {
+                    Ok(())
+                }
+            }
+            TransactionPayload::Contract { call } => {
+                if call.is_empty() || call.len() > CONTRACT_CALL_MAX_LEN {
+                    Err(TransactionError::InvalidPayload)
+                } else {
+                    Ok(())
+                }
+            }
+            TransactionPayload::TransferAsset {
+                recipient, amount, ..
+            } => {
+                if *amount == 0 {
+                    Err(TransactionError::InvalidAmount)
+                } else if *recipient == self.sender {
+                    Err(TransactionError::InvalidPayload)
+                } else {
+                    Ok(())
+                }
+            }
+            TransactionPayload::IssueAsset {
+                recipient, amount, ..
+            } => {
+                if *amount == 0 {
+                    Err(TransactionError::InvalidAmount)
+                } else if *recipient == self.sender {
+                    Err(TransactionError::InvalidPayload)
+                } else {
+                    Ok(())
+                }
+            }
+            TransactionPayload::RedeemAsset { amount, .. } => {
+                if *amount == 0 {
+                    Err(TransactionError::InvalidAmount)
                 } else {
                     Ok(())
                 }
@@ -312,7 +470,61 @@ fn encode_payload(payload: &TransactionPayload) -> Vec<u8> {
             out.extend_from_slice(instruction);
             out
         }
+        TransactionPayload::Contract { call } => {
+            let mut out = Vec::with_capacity(1 + 4 + call.len());
+            out.push(PAYLOAD_CONTRACT);
+            out.extend_from_slice(&(call.len() as u32).to_be_bytes());
+            out.extend_from_slice(call);
+            out
+        }
+        TransactionPayload::TransferAsset {
+            asset,
+            recipient,
+            amount,
+        } => {
+            let mut out = Vec::with_capacity(1 + 32 + 32 + 16);
+            out.push(PAYLOAD_TRANSFER_ASSET);
+            out.extend_from_slice(asset);
+            out.extend_from_slice(&recipient.0);
+            out.extend_from_slice(&amount.to_be_bytes());
+            out
+        }
+        TransactionPayload::IssueAsset {
+            asset,
+            recipient,
+            amount,
+            reference,
+        } => {
+            let mut out = Vec::with_capacity(1 + 32 + 32 + 16 + 32);
+            out.push(PAYLOAD_ISSUE_ASSET);
+            out.extend_from_slice(asset);
+            out.extend_from_slice(&recipient.0);
+            out.extend_from_slice(&amount.to_be_bytes());
+            out.extend_from_slice(reference);
+            out
+        }
+        TransactionPayload::RedeemAsset {
+            asset,
+            amount,
+            reference,
+        } => {
+            let mut out = Vec::with_capacity(1 + 32 + 16 + 32);
+            out.push(PAYLOAD_REDEEM_ASSET);
+            out.extend_from_slice(asset);
+            out.extend_from_slice(&amount.to_be_bytes());
+            out.extend_from_slice(reference);
+            out
+        }
     }
+}
+
+fn wire_version(bytes: &[u8]) -> Result<u32, TransactionError> {
+    let head: [u8; 4] = bytes
+        .get(0..4)
+        .ok_or(TransactionError::InvalidEncoding)?
+        .try_into()
+        .map_err(|_| TransactionError::InvalidEncoding)?;
+    Ok(u32::from_be_bytes(head))
 }
 
 fn map_crypto_error(error: CryptoError) -> TransactionError {
@@ -370,6 +582,71 @@ fn decode_payload(bytes: &[u8]) -> Result<TransactionPayload, TransactionError> 
             }
             Ok(TransactionPayload::Amm {
                 instruction: rest[4..].to_vec(),
+            })
+        }
+        PAYLOAD_CONTRACT => {
+            if rest.len() < 4 {
+                return Err(TransactionError::InvalidEncoding);
+            }
+            let mut len_bytes = [0u8; 4];
+            len_bytes.copy_from_slice(&rest[..4]);
+            let len = u32::from_be_bytes(len_bytes) as usize;
+            if len == 0 || len > CONTRACT_CALL_MAX_LEN || rest.len() != 4 + len {
+                return Err(TransactionError::InvalidEncoding);
+            }
+            Ok(TransactionPayload::Contract {
+                call: rest[4..].to_vec(),
+            })
+        }
+        PAYLOAD_TRANSFER_ASSET => {
+            if rest.len() != 32 + 32 + 16 {
+                return Err(TransactionError::InvalidEncoding);
+            }
+            let mut asset = [0u8; 32];
+            asset.copy_from_slice(&rest[..32]);
+            let recipient =
+                AccountId::from_slice(&rest[32..64]).map_err(|_| TransactionError::InvalidField)?;
+            let mut amount_bytes = [0u8; 16];
+            amount_bytes.copy_from_slice(&rest[64..80]);
+            Ok(TransactionPayload::TransferAsset {
+                asset,
+                recipient,
+                amount: u128::from_be_bytes(amount_bytes),
+            })
+        }
+        PAYLOAD_ISSUE_ASSET => {
+            if rest.len() != 32 + 32 + 16 + 32 {
+                return Err(TransactionError::InvalidEncoding);
+            }
+            let mut asset = [0u8; 32];
+            asset.copy_from_slice(&rest[..32]);
+            let recipient =
+                AccountId::from_slice(&rest[32..64]).map_err(|_| TransactionError::InvalidField)?;
+            let mut amount_bytes = [0u8; 16];
+            amount_bytes.copy_from_slice(&rest[64..80]);
+            let mut reference = [0u8; 32];
+            reference.copy_from_slice(&rest[80..112]);
+            Ok(TransactionPayload::IssueAsset {
+                asset,
+                recipient,
+                amount: u128::from_be_bytes(amount_bytes),
+                reference,
+            })
+        }
+        PAYLOAD_REDEEM_ASSET => {
+            if rest.len() != 32 + 16 + 32 {
+                return Err(TransactionError::InvalidEncoding);
+            }
+            let mut asset = [0u8; 32];
+            asset.copy_from_slice(&rest[..32]);
+            let mut amount_bytes = [0u8; 16];
+            amount_bytes.copy_from_slice(&rest[32..48]);
+            let mut reference = [0u8; 32];
+            reference.copy_from_slice(&rest[48..80]);
+            Ok(TransactionPayload::RedeemAsset {
+                asset,
+                amount: u128::from_be_bytes(amount_bytes),
+                reference,
             })
         }
         _ => Err(TransactionError::InvalidPayload),
@@ -452,7 +729,7 @@ mod tests {
     fn unsupported_version_rejected() {
         let sk = key(3);
         let mut tx = transfer(0x11, 1, 0x22, 5, &sk);
-        tx.version = 2;
+        tx.version = 3;
         tx.sign(&sk).unwrap();
         assert_eq!(
             tx.validate(&sk.public_key()),
@@ -658,6 +935,163 @@ mod tests {
         assert_eq!(
             empty.validate(&sk.public_key()),
             Err(TransactionError::InvalidPayload)
+        );
+    }
+
+    #[test]
+    fn contract_payload_roundtrip_bounds_and_signature_cover() {
+        let sk = key(22);
+        let contract = |call: Vec<u8>, nonce: u64| {
+            signed(
+                Transaction {
+                    version: TRANSACTION_VERSION_V1,
+                    sender: account(0x11),
+                    nonce,
+                    payload: TransactionPayload::Contract { call },
+                    signature: blank_signature(),
+                },
+                &sk,
+            )
+        };
+        let tx = contract(vec![0x01, 0x02, 0x03], 1);
+        assert_eq!(tx.validate(&sk.public_key()), Ok(()));
+        let restored = Transaction::from_canonical_bytes(&tx.canonical_bytes()).unwrap();
+        assert_eq!(restored, tx);
+
+        let mut tampered = tx.clone();
+        tampered.payload = TransactionPayload::Contract {
+            call: vec![0x01, 0x02, 0x04],
+        };
+        assert_eq!(
+            tampered.verify_signature(&sk.public_key()),
+            Err(TransactionError::InvalidSignature)
+        );
+        assert_ne!(tampered.id(), tx.id());
+
+        assert_eq!(
+            contract(Vec::new(), 2).validate(&sk.public_key()),
+            Err(TransactionError::InvalidPayload)
+        );
+        assert_eq!(
+            contract(vec![0; CONTRACT_CALL_MAX_LEN + 1], 3).validate(&sk.public_key()),
+            Err(TransactionError::InvalidPayload)
+        );
+        let mut truncated = tx.canonical_bytes();
+        truncated.remove(48);
+        assert!(Transaction::from_canonical_bytes(&truncated).is_err());
+    }
+
+    fn asset_transfer_v2(sk: &PrivateKey, sender: AccountId, nonce: u64, amount: u128) -> Transaction {
+        signed(
+            Transaction {
+                version: TRANSACTION_VERSION_V2,
+                sender,
+                nonce,
+                payload: TransactionPayload::TransferAsset {
+                    asset: [0xAB; 32],
+                    recipient: account(0x22),
+                    amount,
+                },
+                signature: blank_signature(),
+            },
+            sk,
+        )
+    }
+
+    #[test]
+    fn transfer_asset_roundtrips_and_validates() {
+        let sk = key(30);
+        let tx = asset_transfer_v2(&sk, account(0x11), 5, 1_250);
+        assert_eq!(tx.validate(&sk.public_key()), Ok(()));
+        let wire = tx.canonical_bytes_with_key(&sk.public_key()).unwrap();
+        let restored = Transaction::from_canonical_bytes(&wire).unwrap();
+        assert_eq!(restored, tx);
+        assert_eq!(restored.id(), tx.id());
+        assert_eq!(
+            Transaction::wire_public_key(&wire).unwrap(),
+            Some(sk.public_key())
+        );
+        let zero = asset_transfer_v2(&sk, account(0x11), 6, 0);
+        assert_eq!(
+            zero.validate(&sk.public_key()),
+            Err(TransactionError::InvalidAmount)
+        );
+        let to_self = asset_transfer_v2(&sk, account(0x22), 7, 10);
+        assert_eq!(
+            to_self.validate(&sk.public_key()),
+            Err(TransactionError::InvalidPayload)
+        );
+    }
+
+    #[test]
+    fn a_v2_wire_is_accepted_only_for_the_owner_of_the_account() {
+        let owner = key(31);
+        let tx = asset_transfer_v2(&owner, account(0x11), 1, 50);
+        let wire = tx.canonical_bytes_with_key(&owner.public_key()).unwrap();
+        let verified = Transaction::from_verified_wire(&wire, &owner.key_id()).unwrap();
+        assert_eq!(verified, tx);
+
+        let thief = key(32);
+        assert_eq!(
+            Transaction::from_verified_wire(&wire, &thief.key_id()),
+            Err(TransactionError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn a_forged_or_tampered_v2_wire_is_rejected() {
+        let owner = key(33);
+        let thief = key(34);
+        // El ladrón firma con su clave pero dice ser la cuenta de otro.
+        let forged = asset_transfer_v2(&thief, account(0x11), 1, 50);
+        let wire = forged.canonical_bytes_with_key(&thief.public_key()).unwrap();
+        assert_eq!(
+            Transaction::from_verified_wire(&wire, &owner.key_id()),
+            Err(TransactionError::InvalidSignature)
+        );
+        // Pone la clave del dueño pero la firma es del ladrón.
+        let swapped = forged.canonical_bytes_with_key(&owner.public_key()).unwrap();
+        assert_eq!(
+            Transaction::from_verified_wire(&swapped, &owner.key_id()),
+            Err(TransactionError::InvalidSignature)
+        );
+        // Cambia el importe después de firmar.
+        let tx = asset_transfer_v2(&owner, account(0x11), 2, 50);
+        let mut wire = tx.canonical_bytes_with_key(&owner.public_key()).unwrap();
+        let amount_end = wire.len() - 32 - 64;
+        wire[amount_end - 1] ^= 0x01;
+        assert_eq!(
+            Transaction::from_verified_wire(&wire, &owner.key_id()),
+            Err(TransactionError::InvalidSignature)
+        );
+        // Una firma en blanco no pasa.
+        let blank = Transaction {
+            signature: blank_signature(),
+            ..asset_transfer_v2(&owner, account(0x11), 3, 50)
+        };
+        let wire = blank.canonical_bytes_with_key(&owner.public_key()).unwrap();
+        assert_eq!(
+            Transaction::from_verified_wire(&wire, &owner.key_id()),
+            Err(TransactionError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn a_v1_wire_has_no_key_and_cannot_be_verified() {
+        let sk = key(35);
+        let v1 = transfer(0x11, 1, 0x22, 10, &sk);
+        let wire = v1.canonical_bytes();
+        assert_eq!(Transaction::wire_public_key(&wire).unwrap(), None);
+        assert_eq!(
+            Transaction::from_verified_wire(&wire, &sk.key_id()),
+            Err(TransactionError::UnsupportedVersion)
+        );
+        // v1 histórica se sigue leyendo.
+        assert_eq!(Transaction::from_canonical_bytes(&wire).unwrap(), v1);
+        // Un v1 no puede llevar clave.
+        assert_eq!(
+            v1.canonical_bytes_with_key(&sk.public_key()),
+            Err(TransactionError::UnsupportedVersion)
         );
     }
 

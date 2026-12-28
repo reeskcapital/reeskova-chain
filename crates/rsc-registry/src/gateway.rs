@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Router;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
@@ -29,6 +29,12 @@ pub struct GatewayConfig {
     pub health_ttl: Duration,
     pub rate_per_window: u32,
     pub rate_window: Duration,
+    /// Un proxy en red privada (Caddy en Docker) también puede dar la IP del cliente.
+    /// Loopback siempre puede. Nadie más.
+    pub trust_private_proxies: bool,
+    /// Wallet con frase, clave o contraseña solo por HTTPS (según `X-Forwarded-Proto`
+    /// de un proxy confiable) o desde loopback.
+    pub secrets_need_tls: bool,
     pub max_body: usize,
     /// Si está puesto, un primario caído puede ceder la lectura a un nodo del registro.
     pub registry_url: Option<String>,
@@ -134,9 +140,13 @@ async fn proxy(
     client: ClientAddr,
     req: Request,
 ) -> Response {
-    if let Err(response) = limit(&state, &client) {
+    let caller = client_ip(&state.config, &client, req.headers());
+    if let Err(response) = limit(&state, caller) {
         return response;
     }
+    let secrets_blocked = state.config.secrets_need_tls
+        && !caller.is_loopback()
+        && !over_tls(&state.config, &client, req.headers());
     let path = req.uri().path().to_string();
     if path.starts_with("/admin") || path.starts_with("/v1/admin") || path.contains("://") || path.contains("..")
     {
@@ -161,13 +171,17 @@ async fn proxy(
         Some(kind) => kind,
         None => return error(StatusCode::NOT_FOUND, "not found"),
     };
+    let max_body = if path == "/media" { MEDIA_MAX_BODY } else { state.config.max_body };
     let (parts, body) = req.into_parts();
-    let bytes = match axum::body::to_bytes(body, state.config.max_body).await {
+    let bytes = match axum::body::to_bytes(body, max_body).await {
         Ok(bytes) => bytes,
         Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "request too large"),
     };
-    if path == "/rpc" && blocks_admin_method(&bytes) {
+    if path == "/rpc" && blocks_private_method(&bytes) {
         return error(StatusCode::FORBIDDEN, "unauthorized");
+    }
+    if secrets_blocked && carries_wallet_secret(&path, &bytes) {
+        return error(StatusCode::FORBIDDEN, "https required");
     }
     let backend = match kind {
         RouteKind::Rpc => match pick_rpc(&state).await {
@@ -199,6 +213,10 @@ async fn proxy(
     forward(&state, &backend, &path, parts.uri.query(), &parts.method, &parts.headers, bytes).await
 }
 
+/// `POST /media` sube fotos y videos en bytes crudos; la descarga la sirve Caddy desde disco.
+const MEDIA_MAX_BODY: usize = 50 * 1024 * 1024;
+const MEDIA_TIMEOUT: Duration = Duration::from_secs(180);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RouteKind {
     Rpc,
@@ -208,7 +226,7 @@ enum RouteKind {
 
 fn route_kind(path: &str) -> Option<RouteKind> {
     if path == "/rpc" || path == "/health" || path == "/peer" || path == "/swap" || path.starts_with("/swap/")
-        || path == "/wallet" || path.starts_with("/wallet/")
+        || path == "/wallet" || path.starts_with("/wallet/") || path == "/media"
     {
         Some(RouteKind::Rpc)
     } else if path == "/mobile" || path.starts_with("/mobile/") {
@@ -529,6 +547,9 @@ async fn forward_transport(
         .request(method, &url)
         .header("x-rsc-gateway", "1")
         .body(body.to_vec());
+    if path == "/media" {
+        builder = builder.timeout(MEDIA_TIMEOUT);
+    }
     if let Some(value) = headers.get(axum::http::header::CONTENT_TYPE) {
         builder = builder.header(axum::http::header::CONTENT_TYPE, value);
     }
@@ -597,25 +618,100 @@ fn query_rejected(query: Option<&str>) -> bool {
     query.is_some_and(|query| query.contains("token=") || query.contains("://"))
 }
 
-fn blocks_admin_method(body: &[u8]) -> bool {
+/// Deciden la wallet que cobra el nodo. Solo se llaman en la máquina del nodo.
+const OPERATOR_METHODS: &[&str] = &["rsc_createNodeLink", "rsc_linkNodeWallet"];
+
+fn blocks_private_method(body: &[u8]) -> bool {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         return false;
     };
-    let admin = |value: &Value| {
+    let private = |value: &Value| {
         value
             .get("method")
             .and_then(Value::as_str)
-            .map(|method| method.starts_with("rsc_admin"))
+            .map(|method| method.starts_with("rsc_admin") || OPERATOR_METHODS.contains(&method))
             .unwrap_or(false)
     };
     if let Some(batch) = value.as_array() {
-        batch.iter().any(admin)
+        batch.iter().any(private)
     } else {
-        admin(&value)
+        private(&value)
     }
 }
 
-fn limit(state: &Gw, client: &ClientAddr) -> Result<(), Response> {
+/// Devuelven o reciben frase, clave privada o contraseña.
+const WALLET_SECRET_METHODS: &[&str] = &[
+    "rsc_createNamedWallet",
+    "rsc_openWallet",
+    "rsc_resetWalletPassword",
+];
+
+fn carries_wallet_secret(path: &str, body: &[u8]) -> bool {
+    if matches!(path, "/wallet/create" | "/wallet/login" | "/wallet/password") {
+        return true;
+    }
+    if path != "/rpc" {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let secret = |value: &Value| {
+        value
+            .get("method")
+            .and_then(Value::as_str)
+            .is_some_and(|method| WALLET_SECRET_METHODS.contains(&method))
+    };
+    match value.as_array() {
+        Some(batch) => batch.iter().any(secret),
+        None => secret(&value),
+    }
+}
+
+/// HTTPS terminado por un proxy confiable. El gateway mismo solo habla HTTP.
+fn over_tls(config: &GatewayConfig, client: &ClientAddr, headers: &HeaderMap) -> bool {
+    trusted_proxy(config, client.0.ip())
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.rsplit(',').next())
+            .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
+}
+
+/// Tope de IPs distintas en memoria. Al llegar, se descartan las ventanas vencidas.
+const MAX_TRACKED_CLIENTS: usize = 10_000;
+
+fn trusted_proxy(config: &GatewayConfig, ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+        other => other,
+    };
+    if ip.is_loopback() {
+        return true;
+    }
+    config.trust_private_proxies
+        && match ip {
+            IpAddr::V4(v4) => v4.is_private(),
+            IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+        }
+}
+
+/// IP que cuenta para el límite. Detrás de un proxy confiable es la última de
+/// `X-Forwarded-For`: la que agregó ese proxy, no la que mandó el cliente.
+fn client_ip(config: &GatewayConfig, client: &ClientAddr, headers: &HeaderMap) -> IpAddr {
+    let peer = client.0.ip();
+    if !trusted_proxy(config, peer) {
+        return peer;
+    }
+    headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.rsplit(',').next())
+        .and_then(|last| last.trim().parse::<IpAddr>().ok())
+        .unwrap_or(peer)
+}
+
+fn limit(state: &Gw, caller: IpAddr) -> Result<(), Response> {
     if state.config.rate_per_window == 0 {
         return Ok(());
     }
@@ -624,7 +720,14 @@ fn limit(state: &Gw, client: &ClientAddr) -> Result<(), Response> {
         .lock()
         .map_err(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "storage"))?;
     let now = Instant::now();
-    let entry = hits.entry(client.0.ip().to_string()).or_insert((now, 0));
+    if hits.len() >= MAX_TRACKED_CLIENTS {
+        let window = state.config.rate_window;
+        hits.retain(|_, (start, _)| now.duration_since(*start) < window);
+        if hits.len() >= MAX_TRACKED_CLIENTS {
+            return Err(error(StatusCode::TOO_MANY_REQUESTS, "rate limited"));
+        }
+    }
+    let entry = hits.entry(caller.to_string()).or_insert((now, 0));
     if now.duration_since(entry.0) >= state.config.rate_window {
         *entry = (now, 0);
     }
@@ -713,6 +816,8 @@ mod tests {
                 health_ttl: Duration::from_secs(30),
                 rate_per_window: 20,
                 rate_window: Duration::from_secs(60),
+                trust_private_proxies: false,
+                secrets_need_tls: false,
                 max_body: 1024 * 1024,
                 registry_url: None,
                 expect_network_id: None,
@@ -776,6 +881,8 @@ mod tests {
                 health_ttl: Duration::ZERO,
                 rate_per_window: 50,
                 rate_window: Duration::from_secs(60),
+                trust_private_proxies: false,
+                secrets_need_tls: false,
                 max_body: 1024 * 1024,
                 registry_url: None,
                 expect_network_id: None,
@@ -819,6 +926,8 @@ mod tests {
                 health_ttl: Duration::ZERO,
                 rate_per_window: 50,
                 rate_window: Duration::from_secs(60),
+                trust_private_proxies: false,
+                secrets_need_tls: false,
                 max_body: 1024 * 1024,
                 registry_url: None,
                 expect_network_id: None,
@@ -862,6 +971,8 @@ mod tests {
                 health_ttl: Duration::ZERO,
                 rate_per_window: 50,
                 rate_window: Duration::from_secs(60),
+                trust_private_proxies: false,
+                secrets_need_tls: false,
                 max_body: 1024 * 1024,
                 registry_url: None,
                 expect_network_id: None,
@@ -899,6 +1010,8 @@ mod tests {
             health_ttl: Duration::from_secs(1),
             rate_per_window: 1,
             rate_window: Duration::from_secs(60),
+            trust_private_proxies: false,
+            secrets_need_tls: false,
             max_body: 1024,
             registry_url: None,
             expect_network_id: None,
@@ -929,6 +1042,8 @@ mod tests {
                 health_ttl: Duration::from_secs(30),
                 rate_per_window: 20,
                 rate_window: Duration::from_secs(60),
+                trust_private_proxies: false,
+                secrets_need_tls: false,
                 max_body: 1024 * 1024,
                 registry_url: None,
                 expect_network_id: None,
@@ -996,6 +1111,8 @@ mod tests {
                 health_ttl: Duration::from_secs(30),
                 rate_per_window: 20,
                 rate_window: Duration::from_secs(60),
+                trust_private_proxies: false,
+                secrets_need_tls: false,
                 max_body: 1024 * 1024,
                 registry_url: Some(format!("http://{registry}")),
                 expect_network_id: Some("rsc-public".into()),
@@ -1020,5 +1137,135 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(archive.status(), 503);
+    }
+
+    fn proxy_config(trust_private_proxies: bool) -> GatewayConfig {
+        GatewayConfig {
+            rpc_backends: vec!["http://127.0.0.1:1".into()],
+            mobile_backend: None,
+            community_backend: None,
+            timeout: Duration::from_secs(1),
+            health_ttl: Duration::from_secs(1),
+            rate_per_window: 1,
+            rate_window: Duration::from_secs(60),
+            trust_private_proxies,
+            secrets_need_tls: false,
+            max_body: 1024,
+            registry_url: None,
+            expect_network_id: None,
+            expect_chain_id: None,
+            expect_genesis: None,
+        }
+    }
+
+    fn forwarded(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn client_ip_trusts_forwarded_for_only_from_a_trusted_proxy() {
+        let loopback = ClientAddr("127.0.0.1:4000".parse().unwrap());
+        let docker = ClientAddr("172.18.0.3:4000".parse().unwrap());
+        let outside = ClientAddr("198.51.100.7:4000".parse().unwrap());
+        let spoofed = forwarded("10.9.9.9, 203.0.113.5");
+        let real: IpAddr = "203.0.113.5".parse().unwrap();
+
+        assert_eq!(client_ip(&proxy_config(false), &loopback, &spoofed), real);
+        assert_eq!(client_ip(&proxy_config(false), &docker, &spoofed), docker.0.ip());
+        assert_eq!(client_ip(&proxy_config(true), &docker, &spoofed), real);
+        assert_eq!(client_ip(&proxy_config(true), &outside, &spoofed), outside.0.ip());
+        assert_eq!(
+            client_ip(&proxy_config(true), &loopback, &forwarded("basura")),
+            loopback.0.ip()
+        );
+        assert_eq!(client_ip(&proxy_config(true), &loopback, &HeaderMap::new()), loopback.0.ip());
+    }
+
+    #[tokio::test]
+    async fn rate_limit_counts_each_forwarded_client_apart() {
+        let backend = serve_app(rpc_app("3", "rsc-public", 0)).await;
+        let gateway = serve_app(
+            router(GatewayConfig {
+                rpc_backends: vec![format!("http://{backend}")],
+                rate_per_window: 1,
+                ..proxy_config(false)
+            })
+            .unwrap(),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let send = |ip: &'static str| {
+            client
+                .get(format!("http://{gateway}/health"))
+                .header("x-forwarded-for", ip)
+                .send()
+        };
+        assert_eq!(send("203.0.113.1").await.unwrap().status(), 200);
+        assert_eq!(send("203.0.113.1").await.unwrap().status(), 429);
+        assert_eq!(send("203.0.113.2").await.unwrap().status(), 200);
+    }
+
+    #[tokio::test]
+    async fn wallet_secrets_need_https_behind_the_proxy() {
+        let backend = serve_app(rpc_app("3", "rsc-public", 0)).await;
+        let gateway = serve_app(
+            router(GatewayConfig {
+                rpc_backends: vec![format!("http://{backend}")],
+                rate_per_window: 50,
+                secrets_need_tls: true,
+                ..proxy_config(false)
+            })
+            .unwrap(),
+        )
+        .await;
+        let client = reqwest::Client::new();
+        let create = r#"{"jsonrpc":"2.0","id":1,"method":"rsc_openWallet","params":{"name":"a","seed_phrase":"b","password":"c"}}"#;
+        let status = r#"{"jsonrpc":"2.0","id":1,"method":"rsc_getStatus","params":{}}"#;
+        let send = |body: &'static str, proto: &'static str| {
+            client
+                .post(format!("http://{gateway}/rpc"))
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", "203.0.113.4")
+                .header("x-forwarded-proto", proto)
+                .body(body)
+                .send()
+        };
+        assert_eq!(send(create, "http").await.unwrap().status(), 403);
+        assert_eq!(send(create, "https").await.unwrap().status(), 200);
+        assert_eq!(send(status, "http").await.unwrap().status(), 200);
+        let login = client
+            .post(format!("http://{gateway}/wallet/login"))
+            .header("x-forwarded-for", "203.0.113.4")
+            .header("x-forwarded-proto", "http")
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login.status(), 403);
+        let local = client
+            .post(format!("http://{gateway}/rpc"))
+            .header("content-type", "application/json")
+            .body(create)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(local.status(), 200);
+    }
+
+    #[test]
+    fn operator_methods_never_cross_the_gateway() {
+        for body in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"rsc_createNodeLink","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"rsc_linkNodeWallet","params":{"seed_phrase":"x"}}"#,
+            r#"[{"jsonrpc":"2.0","id":1,"method":"rsc_getStatus"},{"jsonrpc":"2.0","id":2,"method":"rsc_linkNodeWallet"}]"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"rsc_adminCreditAsset","params":{}}"#,
+        ] {
+            assert!(blocks_private_method(body.as_bytes()), "{body}");
+        }
+        assert!(!blocks_private_method(
+            br#"{"jsonrpc":"2.0","id":1,"method":"rsc_getStatus","params":{}}"#
+        ));
     }
 }

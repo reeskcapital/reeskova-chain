@@ -1,0 +1,28 @@
+[package]
+name = "rsc-cli"
+version = "0.1.0"
+edition = "2021"
+authors = ["RSC Chain Team", "Steeve"]
+description = "CLI para desplegar y usar smart contracts en RSC Chain"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "rsc"
+path = "src/main.rs"
+
+[dependencies]
+rsc-core = { path = "../rsc-core" }
+rsc-crypto = { path = "../rsc-crypto" }
+rsc-ledger = { path = "../rsc-ledger" }
+rsc-state = { path = "../rsc-state" }
+rsc-contracts = { path = "../rsc-contracts" }
+anyhow = "1"
+clap = { version = "4", default-features = false, features = ["std", "env", "help", "usage", "error-context"] }
+flate2 = "1"
+hex = "0.4"
+serde_json = "1.0"
+ureq = { version = "2", features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3"

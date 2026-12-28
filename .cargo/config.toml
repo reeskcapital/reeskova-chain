@@ -2,3 +2,30 @@
 # Uso: cargo test-chain
 [alias]
 test-chain = "test chain::"
+
+# Google Play exige ELF alineado a 16 kB en ABIs de 64 bits (Android 15+).
+# NDK r27 no lo aplica por defecto; r28 sí. El nodo móvil se enlaza con r27c.
+[target.aarch64-linux-android]
+rustflags = [
+    "-C",
+    "link-arg=-Wl,-z,max-page-size=16384",
+    "-C",
+    "link-arg=-Wl,-z,common-page-size=16384",
+]
+
+[target.x86_64-linux-android]
+rustflags = [
+    "-C",
+    "link-arg=-Wl,-z,max-page-size=16384",
+    "-C",
+    "link-arg=-Wl,-z,common-page-size=16384",
+]
+
+[target.wasm32-unknown-unknown]
+rustflags = [
+    "-C",
+    "link-arg=-s",
+    "-C",
+    "target-feature=-reference-types,-bulk-memory,-bulk-memory-opt,-multivalue,-nontrapping-fptoint",
+]
+

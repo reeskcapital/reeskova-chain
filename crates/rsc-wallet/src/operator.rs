@@ -209,7 +209,7 @@ mod tests {
         )
         .is_err());
         assert!(
-            OperatorProof::verify(proof.address(), &other.public_key(), &proof.signature(),)
+            OperatorProof::verify(proof.address(), other.public_key(), &proof.signature(),)
                 .is_err()
         );
     }

@@ -3111,6 +3111,10 @@ impl Propagation {
             sync_status: "local".into(),
             latest_height: 0,
             latest_block_hash: encode_hex(&[0u8; 32]),
+            currency_name: rsc_rpc::NATIVE_CURRENCY_NAME.into(),
+            currency_symbol: rsc_rpc::NATIVE_CURRENCY_SYMBOL.into(),
+            currency_decimals: rsc_rpc::NATIVE_CURRENCY_DECIMALS,
+            currency_logo: rsc_rpc::NATIVE_CURRENCY_LOGO.into(),
         }
     }
 }

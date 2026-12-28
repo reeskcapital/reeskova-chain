@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod evm;
 pub mod operator;
 mod phrase;
 
@@ -128,6 +129,19 @@ impl Wallet {
     pub fn seed_phrase(&self) -> &str {
         &self.phrase
     }
+
+    /// Dirección EVM `0x` (EIP-55) de la cuenta `index`. Sirve en BNB Chain,
+    /// Ethereum, Polygon y cualquier red EVM; coincide con MetaMask.
+    pub fn evm_address(&self, index: u32) -> Result<String, WalletError> {
+        let key = evm::signing_key(&self.phrase, index)?;
+        Ok(evm::address_of(&key))
+    }
+
+    /// Clave secp256k1 de la cuenta EVM `index`. Se borra al soltarla; el
+    /// llamador la trata como secreto y no la saca del dispositivo.
+    pub fn evm_signing_key(&self, index: u32) -> Result<k256::ecdsa::SigningKey, WalletError> {
+        evm::signing_key(&self.phrase, index)
+    }
 }
 
 pub(crate) fn account_id_of(key_id: &KeyId) -> [u8; 32] {
@@ -181,6 +195,42 @@ mod tests {
             "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc1"
         );
         assert_eq!(wallet.seed_phrase(), phrase);
+        assert_eq!(
+            wallet.address(),
+            "rsc34e75df8ffcc1766aa8a111fd24135ed4c99995cb430796a3c796841c1e3951c"
+        );
         assert!(Wallet::from_phrase("abandon abandon abandon").is_err());
+    }
+
+    #[test]
+    fn the_abandon_phrase_derives_the_metamask_evm_accounts() {
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let wallet = Wallet::from_phrase(phrase).unwrap();
+        assert_eq!(
+            wallet.evm_address(0).unwrap(),
+            "0x9858EfFD232B4033E47d90003D41EC34EcaEda94"
+        );
+        assert_eq!(
+            super::hex(&wallet.evm_signing_key(0).unwrap().to_bytes()),
+            "1ab42cc412b618bdea3a599e3c9bae199ebf030895b039e9db1e30dafb12b727"
+        );
+        assert_eq!(
+            wallet.evm_address(1).unwrap(),
+            "0x6Fac4D18c912343BF86fa7049364Dd4E424Ab9C0"
+        );
+        assert!(wallet.address().starts_with("rsc"));
+    }
+
+    #[test]
+    fn the_evm_address_survives_restore_and_differs_between_wallets() {
+        let wallet = Wallet::generate().unwrap();
+        let address = wallet.evm_address(0).unwrap();
+        assert_eq!(address.len(), 42);
+        assert!(address.starts_with("0x"));
+        let restored = Wallet::from_phrase(wallet.seed_phrase()).unwrap();
+        assert_eq!(restored.evm_address(0).unwrap(), address);
+        assert_ne!(wallet.evm_address(1).unwrap(), address);
+        let other = Wallet::generate().unwrap();
+        assert_ne!(other.evm_address(0).unwrap(), address);
     }
 }

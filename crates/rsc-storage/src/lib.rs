@@ -10,7 +10,7 @@ mod database;
 mod snapshots;
 
 pub use database::{
-    ColumnFamily, DatabaseConfig, RscDatabase, StorageBatch, StorageError, StorageKey,
-    StorageValue, STORAGE_SCHEMA_VERSION,
+    ColumnFamily, DatabaseConfig, DatabaseSnapshot, RscDatabase, StorageBatch, StorageError,
+    StorageKey, StorageValue, STORAGE_SCHEMA_VERSION,
 };
 pub use snapshots::{Snapshot, SnapshotError, SnapshotManager, SnapshotManifest, SnapshotMetadata};

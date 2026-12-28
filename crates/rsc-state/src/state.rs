@@ -5,13 +5,15 @@
 
 use crate::account::{derive_account_id, Account, AccountId};
 use crate::{
-    domain_hash, StateError, ACCOUNT_LEAF_DOMAIN, ACCOUNT_NAMESPACE, META_NAMESPACE,
+    domain_hash, StateError, ACCOUNT_LEAF_DOMAIN, ACCOUNT_NAMESPACE, DATA_KEY_MAX_LEN,
+    DATA_LEAF_DOMAIN, DATA_NAMESPACE, DATA_PATH_DOMAIN, DATA_VALUE_MAX_LEN, META_NAMESPACE,
     SMT_EMPTY_LEAF_DOMAIN, SMT_NAMESPACE, SMT_NODE_DOMAIN, STATE_SCHEMA_V1, TREE_DEPTH,
 };
 use core::fmt;
 use rsc_crypto::KeyId;
-use rsc_storage::{ColumnFamily, RscDatabase, StorageBatch};
+use rsc_storage::{ColumnFamily, DatabaseSnapshot, RscDatabase, StorageBatch};
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Raíz del estado lógico. 32 bytes, distinta de un hash de bloque o de transacción.
@@ -170,6 +172,48 @@ pub enum StateOperation {
         /// Cuentas que cobran. Cada monto es estrictamente positivo.
         payouts: Vec<(AccountId, u128)>,
     },
+    /// Cobra una comisión y consume el nonce del emisor.
+    ///
+    /// Ancla de toda transacción de contrato: se aplica aunque la ejecución
+    /// falle. `validator_fee` va a `fee_pool`; `burn_fee` se destruye.
+    ChargeFee {
+        /// Cuenta firmante. Debe existir.
+        account: AccountId,
+        /// Nonce que debe coincidir con el actual.
+        expected_nonce: u64,
+        /// Parte para validadores (puede ser cero).
+        validator_fee: u128,
+        /// Parte quemada (puede ser cero).
+        burn_fee: u128,
+        /// Reserva de fees. Debe existir si `validator_fee` es positivo.
+        fee_pool: AccountId,
+    },
+    /// Mueve saldo nativo sin tocar nonces.
+    ///
+    /// No lleva firma propia: quien construye la transición ya autorizó el
+    /// débito (fondos adjuntos a una transacción firmada, o un envío del
+    /// propio contrato). Ninguna transacción de usuario la produce directamente.
+    MoveNative {
+        /// Cuenta que paga. Debe existir.
+        from: AccountId,
+        /// Cuenta que recibe. Debe existir. No puede ser `from`.
+        to: AccountId,
+        /// Importe estrictamente positivo.
+        amount: u128,
+    },
+    /// Escribe (`Some`) o borra (`None`) un registro de datos.
+    ///
+    /// El registro entra en la raíz bajo la ruta
+    /// `SHA-256(DATA-PATH || space || key)`. Un valor vacío no es válido:
+    /// la ausencia se expresa con `None`.
+    PutData {
+        /// Espacio de 32 bytes: dirección de contrato o registro de sistema.
+        space: [u8; 32],
+        /// Clave dentro del espacio. Hasta [`DATA_KEY_MAX_LEN`] bytes.
+        key: Vec<u8>,
+        /// Valor nuevo, hasta [`DATA_VALUE_MAX_LEN`] bytes, o `None` para borrar.
+        value: Option<Vec<u8>>,
+    },
 }
 
 /// Conjunto ordenado de operaciones contra una raíz y una versión conocidas.
@@ -255,7 +299,7 @@ impl StateCommitment {
 pub struct StateSnapshot<'a> {
     root: StateRoot,
     version: u64,
-    storage: &'a RscDatabase,
+    storage: DatabaseSnapshot<'a>,
 }
 
 impl<'a> StateSnapshot<'a> {
@@ -271,7 +315,7 @@ impl<'a> StateSnapshot<'a> {
 
     /// Lee una cuenta sin crearla y sin alterar el estado vivo.
     pub fn get_account(&self, account_id: &AccountId) -> Result<Option<Account>, StateError> {
-        match db_get(self.storage, &account_storage_key(account_id))? {
+        match snap_get(&self.storage, &account_storage_key(account_id))? {
             None => Ok(None),
             Some(bytes) => Ok(Some(Account::from_bytes(&bytes)?)),
         }
@@ -338,6 +382,55 @@ impl State {
         Ok(db_get(&self.db, &account_storage_key(account_id))?.is_some())
     }
 
+    /// Valor persistido de un registro de datos. `Ok(None)` si no existe.
+    pub fn get_data(&self, space: &[u8; 32], key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+        if key.len() > DATA_KEY_MAX_LEN {
+            return Err(StateError::InvalidData);
+        }
+        db_get(&self.db, &data_storage_key(space, key))
+    }
+
+    /// Primer registro persistido de `space` dentro de `[lower, upper]`.
+    ///
+    /// `reverse = false` devuelve la clave menor; `reverse = true`, la mayor.
+    /// Las cotas son claves del espacio, sin prefijo. No carga el rango.
+    pub fn seek_data(
+        &self,
+        space: &[u8; 32],
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        reverse: bool,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>, StateError> {
+        let prefix = data_storage_key(space, &[]);
+        let physical = |bound: Bound<&[u8]>| match bound {
+            Bound::Included(key) => Bound::Included(data_storage_key(space, key)),
+            Bound::Excluded(key) => Bound::Excluded(data_storage_key(space, key)),
+            Bound::Unbounded => Bound::Unbounded,
+        };
+        let lower = match physical(lower) {
+            Bound::Unbounded => Bound::Included(prefix.clone()),
+            bound => bound,
+        };
+        let upper = match physical(upper) {
+            Bound::Unbounded => prefix_successor(&prefix).map_or(Bound::Unbounded, Bound::Excluded),
+            bound => bound,
+        };
+        let found = self.db.seek(
+            STATE_CF,
+            bound_as_slice(&lower),
+            bound_as_slice(&upper),
+            reverse,
+        )?;
+        let Some((key, value)) = found else {
+            return Ok(None);
+        };
+        let key = key.as_bytes();
+        if !key.starts_with(&prefix) {
+            return Ok(None);
+        }
+        Ok(Some((key[prefix.len()..].to_vec(), value.as_bytes().to_vec())))
+    }
+
     /// Inicializa el génesis una sola vez.
     ///
     /// Inserta las cuentas en un árbol vacío. El orden del slice no cambia
@@ -356,14 +449,17 @@ impl State {
         if meta.root != StateRoot::empty() {
             return Err(StateError::CorruptedMetadata);
         }
-        if !prefix_empty(&self.db, ACCOUNT_NAMESPACE)? || !prefix_empty(&self.db, SMT_NAMESPACE)? {
+        if !prefix_empty(&self.db, ACCOUNT_NAMESPACE)?
+            || !prefix_empty(&self.db, SMT_NAMESPACE)?
+            || !prefix_empty(&self.db, DATA_NAMESPACE)?
+        {
             return Err(StateError::CorruptedMetadata);
         }
 
         let staged = stage_genesis(accounts)?;
-        let (nodes, root) = build_tree(&staged)?;
+        let (nodes, root) = build_tree(&staged, &[])?;
         let mut batch = StorageBatch::new();
-        fill_state_batch(&mut batch, &staged, &nodes);
+        fill_state_batch(&mut batch, &staged, &BTreeMap::new(), &nodes);
         put_meta(&mut batch, &root, version, true);
         let previous_root = meta.root;
         let previous_version = meta.version;
@@ -434,6 +530,7 @@ impl State {
         }
 
         let mut accounts = BTreeMap::new();
+        let mut data = BTreeMap::new();
         let mut nodes = BTreeMap::new();
         let mut computed_root = None;
         for operation in &transition.operations {
@@ -441,12 +538,13 @@ impl State {
                 &self.db,
                 operation,
                 &mut accounts,
+                &mut data,
                 &mut nodes,
             )?);
         }
         let root = computed_root.ok_or(StateError::InvalidTransition)?;
 
-        fill_state_batch(batch, &accounts, &nodes);
+        fill_state_batch(batch, &accounts, &data, &nodes);
         batch.put(STATE_CF, &meta_key(b"ROOT"), &root);
         batch.put(STATE_CF, &meta_key(b"VERSION"), &new_version.to_be_bytes());
         Ok(StateCommitment {
@@ -478,7 +576,18 @@ impl State {
             }
             staged.insert(id, account);
         }
-        let (nodes, root) = build_tree(&staged)?;
+        let mut records = Vec::new();
+        for (key, value) in db_scan(&self.db, DATA_NAMESPACE)? {
+            if key.len() < DATA_NAMESPACE.len() + 32 {
+                return Err(StateError::Serialization);
+            }
+            let mut space = [0u8; 32];
+            space.copy_from_slice(&key[DATA_NAMESPACE.len()..DATA_NAMESPACE.len() + 32]);
+            let record_key = key[DATA_NAMESPACE.len() + 32..].to_vec();
+            validate_data_record(&record_key, Some(&value))?;
+            records.push((space, record_key, value));
+        }
+        let (nodes, root) = build_tree(&staged, &records)?;
         if root != meta.root.to_bytes() {
             return Err(StateError::StateRootMismatch);
         }
@@ -505,8 +614,13 @@ impl State {
 
     /// Captura raíz, versión y bytes de cuenta de forma coherente.
     pub fn snapshot(&self) -> Result<StateSnapshot<'_>, StateError> {
-        let meta = present_meta(read_meta_values(&self.db)?)?;
-        let storage = &self.db;
+        let storage = self.db.read_snapshot();
+        let meta = present_meta((
+            snap_get(&storage, &meta_key(b"SCHEMA"))?,
+            snap_get(&storage, &meta_key(b"ROOT"))?,
+            snap_get(&storage, &meta_key(b"VERSION"))?,
+            snap_get(&storage, &meta_key(b"INITIALIZED"))?,
+        ))?;
         Ok(StateSnapshot {
             root: meta.root,
             version: meta.version,
@@ -572,12 +686,21 @@ type MetaRaw = (
     Option<Vec<u8>>,
 );
 
-fn build_tree(accounts: &BTreeMap<AccountId, Account>) -> Result<BuiltTree, StateError> {
+type DataRecord = ([u8; 32], Vec<u8>, Vec<u8>);
+
+fn build_tree(
+    accounts: &BTreeMap<AccountId, Account>,
+    records: &[DataRecord],
+) -> Result<BuiltTree, StateError> {
     let mut nodes = BTreeMap::new();
     let mut root = StateRoot::empty().to_bytes();
     for (id, account) in accounts {
         let leaf = account_leaf_hash(id, &account.to_bytes());
         root = update_leaf(None, &mut nodes, id.as_bytes(), leaf)?;
+    }
+    for (space, key, value) in records {
+        let path = data_path(space, key);
+        root = update_leaf(None, &mut nodes, &path, data_leaf_hash(space, key, value))?;
     }
     Ok((nodes, root))
 }
@@ -586,9 +709,78 @@ fn apply_operation(
     db: &RscDatabase,
     operation: &StateOperation,
     accounts: &mut BTreeMap<AccountId, Account>,
+    data: &mut BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     nodes: &mut BTreeMap<NodeId, Option<[u8; 32]>>,
 ) -> Result<[u8; 32], StateError> {
     match operation {
+        StateOperation::ChargeFee {
+            account,
+            expected_nonce,
+            validator_fee,
+            burn_fee,
+            fee_pool,
+        } => {
+            let fee_total = validator_fee
+                .checked_add(*burn_fee)
+                .ok_or(StateError::BalanceOverflow)?;
+            let payer = read_account(db, accounts, account)?.ok_or(StateError::AccountNotFound)?;
+            if payer.nonce() != *expected_nonce {
+                return Err(StateError::NonceMismatch);
+            }
+            let balance = payer
+                .native_balance()
+                .checked_sub(fee_total)
+                .ok_or(StateError::InsufficientBalance)?;
+            let nonce = payer.nonce().checked_add(1).ok_or(StateError::NonceOverflow)?;
+            let payer = payer.with_balance_and_nonce(balance, nonce);
+            payer.validate()?;
+            let mut root = write_account_leaf(db, nodes, &payer)?;
+            accounts.insert(*account, payer);
+            if *validator_fee > 0 {
+                let pool =
+                    read_account(db, accounts, fee_pool)?.ok_or(StateError::AccountNotFound)?;
+                let pool_balance = pool
+                    .native_balance()
+                    .checked_add(*validator_fee)
+                    .ok_or(StateError::BalanceOverflow)?;
+                let pool = pool.with_balance_and_nonce(pool_balance, pool.nonce());
+                pool.validate()?;
+                root = write_account_leaf(db, nodes, &pool)?;
+                accounts.insert(*fee_pool, pool);
+            }
+            Ok(root)
+        }
+        StateOperation::MoveNative { from, to, amount } => {
+            let payer = read_account(db, accounts, from)?.ok_or(StateError::AccountNotFound)?;
+            let payee = read_account(db, accounts, to)?.ok_or(StateError::AccountNotFound)?;
+            let payer_balance = payer
+                .native_balance()
+                .checked_sub(*amount)
+                .ok_or(StateError::InsufficientBalance)?;
+            let payee_balance = payee
+                .native_balance()
+                .checked_add(*amount)
+                .ok_or(StateError::BalanceOverflow)?;
+            let payer = payer.with_balance_and_nonce(payer_balance, payer.nonce());
+            let payee = payee.with_balance_and_nonce(payee_balance, payee.nonce());
+            payer.validate()?;
+            payee.validate()?;
+            write_account_leaf(db, nodes, &payer)?;
+            let root = write_account_leaf(db, nodes, &payee)?;
+            accounts.insert(*from, payer);
+            accounts.insert(*to, payee);
+            Ok(root)
+        }
+        StateOperation::PutData { space, key, value } => {
+            let path = data_path(space, key);
+            let leaf = match value {
+                Some(value) => data_leaf_hash(space, key, value),
+                None => empty_leaf_hash(),
+            };
+            let root = update_leaf(Some(db), nodes, &path, leaf)?;
+            data.insert(data_storage_key(space, key), value.clone());
+            Ok(root)
+        }
         StateOperation::CreateAccount { owner_key_id } => {
             let account = Account::new(*owner_key_id);
             account.validate()?;
@@ -800,9 +992,48 @@ fn write_account_leaf(
     update_leaf(Some(db), nodes, account.account_id().as_bytes(), leaf)
 }
 
+fn validate_data_record(key: &[u8], value: Option<&[u8]>) -> Result<(), StateError> {
+    if key.len() > DATA_KEY_MAX_LEN {
+        return Err(StateError::InvalidData);
+    }
+    match value {
+        Some(value) if value.is_empty() || value.len() > DATA_VALUE_MAX_LEN => {
+            Err(StateError::InvalidData)
+        }
+        _ => Ok(()),
+    }
+}
+
 fn validate_operation_shape(operation: &StateOperation) -> Result<(), StateError> {
     match operation {
         StateOperation::CreateAccount { .. } => Ok(()),
+        StateOperation::ChargeFee {
+            account,
+            validator_fee,
+            burn_fee,
+            fee_pool,
+            ..
+        } => {
+            validator_fee
+                .checked_add(*burn_fee)
+                .ok_or(StateError::BalanceOverflow)?;
+            if *validator_fee > 0 && fee_pool == account {
+                return Err(StateError::InvalidTransfer);
+            }
+            Ok(())
+        }
+        StateOperation::MoveNative { from, to, amount } => {
+            if *amount == 0 {
+                return Err(StateError::InvalidAmount);
+            }
+            if from == to {
+                return Err(StateError::InvalidTransfer);
+            }
+            Ok(())
+        }
+        StateOperation::PutData { key, value, .. } => {
+            validate_data_record(key, value.as_deref())
+        }
         StateOperation::Transfer {
             from, to, amount, ..
         } => {
@@ -883,10 +1114,17 @@ fn read_account(
 fn fill_state_batch(
     batch: &mut StorageBatch,
     accounts: &BTreeMap<AccountId, Account>,
+    data: &BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     nodes: &BTreeMap<NodeId, Option<[u8; 32]>>,
 ) {
     for (id, account) in accounts {
         batch.put(STATE_CF, &account_storage_key(id), &account.to_bytes());
+    }
+    for (key, value) in data {
+        match value {
+            Some(value) => batch.put(STATE_CF, key, value),
+            None => batch.delete(STATE_CF, key),
+        }
     }
     for (node, slot) in nodes {
         let key = node_storage_key(node.depth, &node.prefix);
@@ -916,6 +1154,12 @@ const STATE_CF: ColumnFamily = ColumnFamily::Default;
 
 fn db_get(db: &RscDatabase, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
     Ok(db
+        .get(STATE_CF, key)?
+        .map(|value| value.as_bytes().to_vec()))
+}
+
+fn snap_get(snap: &DatabaseSnapshot<'_>, key: &[u8]) -> Result<Option<Vec<u8>>, StateError> {
+    Ok(snap
         .get(STATE_CF, key)?
         .map(|value| value.as_bytes().to_vec()))
 }
@@ -1020,6 +1264,46 @@ fn meta_key(suffix: &[u8]) -> Vec<u8> {
 
 fn account_leaf_hash(id: &AccountId, canonical: &[u8]) -> [u8; 32] {
     domain_hash(ACCOUNT_LEAF_DOMAIN, &[id.as_bytes(), canonical])
+}
+
+fn data_storage_key(space: &[u8; 32], key: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(DATA_NAMESPACE.len() + 32 + key.len());
+    out.extend_from_slice(DATA_NAMESPACE);
+    out.extend_from_slice(space);
+    out.extend_from_slice(key);
+    out
+}
+
+/// Ruta SMT del registro. `space` tiene longitud fija, así que la
+/// concatenación con `key` no es ambigua.
+fn data_path(space: &[u8; 32], key: &[u8]) -> [u8; 32] {
+    domain_hash(DATA_PATH_DOMAIN, &[space, key])
+}
+
+/// Hoja del registro. La longitud de la clave separa clave y valor.
+fn data_leaf_hash(space: &[u8; 32], key: &[u8], value: &[u8]) -> [u8; 32] {
+    let key_len = u32::try_from(key.len()).unwrap_or(u32::MAX).to_be_bytes();
+    domain_hash(DATA_LEAF_DOMAIN, &[space, &key_len, key, value])
+}
+
+/// Menor clave mayor que todas las que empiezan por `prefix`.
+fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut out = prefix.to_vec();
+    while let Some(last) = out.pop() {
+        if last < u8::MAX {
+            out.push(last + 1);
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn bound_as_slice(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+    match bound {
+        Bound::Included(key) => Bound::Included(key.as_slice()),
+        Bound::Excluded(key) => Bound::Excluded(key.as_slice()),
+        Bound::Unbounded => Bound::Unbounded,
+    }
 }
 
 // ----------------------------
@@ -2204,5 +2488,217 @@ mod tests {
         assert_eq!(balance, 0u128);
         let nonce = Account::new(owner(1)).nonce();
         assert_eq!(nonce, 0u64);
+    }
+
+    fn put(space: u8, key: &[u8], value: Option<&[u8]>) -> StateOperation {
+        StateOperation::PutData {
+            space: [space; 32],
+            key: key.to_vec(),
+            value: value.map(<[u8]>::to_vec),
+        }
+    }
+
+    #[test]
+    fn data_records_are_committed_and_deletion_restores_root() {
+        let env = open_env();
+        genesis(&env.state, &[GenesisAccount::new(owner(1), 100)], 1);
+        let base = env.state.state_root().unwrap();
+        apply(&env.state, vec![put(7, b"k", Some(b"v1"))], 2).unwrap();
+        let with_v1 = env.state.state_root().unwrap();
+        assert_ne!(with_v1, base);
+        assert_eq!(env.state.get_data(&[7; 32], b"k").unwrap(), Some(b"v1".to_vec()));
+        apply(&env.state, vec![put(7, b"k", Some(b"v2"))], 3).unwrap();
+        let with_v2 = env.state.state_root().unwrap();
+        assert_ne!(with_v2, with_v1);
+        apply(&env.state, vec![put(7, b"k", None)], 4).unwrap();
+        assert_eq!(env.state.state_root().unwrap(), base);
+        assert_eq!(env.state.get_data(&[7; 32], b"k").unwrap(), None);
+        env.state.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn data_root_is_order_independent_and_space_separated() {
+        let a = open_env();
+        let b = open_env();
+        for env in [&a, &b] {
+            genesis(&env.state, &[GenesisAccount::new(owner(1), 100)], 1);
+        }
+        apply(
+            &a.state,
+            vec![put(1, b"x", Some(b"1")), put(2, b"x", Some(b"2"))],
+            2,
+        )
+        .unwrap();
+        apply(
+            &b.state,
+            vec![put(2, b"x", Some(b"2")), put(1, b"x", Some(b"1"))],
+            2,
+        )
+        .unwrap();
+        assert_eq!(a.state.state_root().unwrap(), b.state.state_root().unwrap());
+
+        let c = open_env();
+        genesis(&c.state, &[GenesisAccount::new(owner(1), 100)], 1);
+        apply(
+            &c.state,
+            vec![put(1, b"x", Some(b"2")), put(2, b"x", Some(b"1"))],
+            2,
+        )
+        .unwrap();
+        assert_ne!(a.state.state_root().unwrap(), c.state.state_root().unwrap());
+        a.state.verify_integrity().unwrap();
+    }
+
+    #[test]
+    fn invalid_data_records_do_not_commit() {
+        let env = open_env();
+        genesis(&env.state, &[GenesisAccount::new(owner(1), 100)], 1);
+        let before = fingerprint(&env);
+        let empty = apply(&env.state, vec![put(1, b"k", Some(b""))], 2).unwrap_err();
+        assert!(matches!(empty, StateError::InvalidData));
+        let long_key = vec![0u8; crate::DATA_KEY_MAX_LEN + 1];
+        let long = apply(&env.state, vec![put(1, &long_key, Some(b"v"))], 2).unwrap_err();
+        assert!(matches!(long, StateError::InvalidData));
+        assert_eq!(fingerprint(&env), before);
+    }
+
+    #[test]
+    fn tampered_data_record_fails_integrity() {
+        let env = open_env();
+        genesis(&env.state, &[GenesisAccount::new(owner(1), 100)], 1);
+        apply(&env.state, vec![put(3, b"k", Some(b"honest"))], 2).unwrap();
+        env.state.verify_integrity().unwrap();
+        env.db
+            .put(STATE_CF, &data_storage_key(&[3; 32], b"k"), b"forged")
+            .unwrap();
+        assert!(matches!(
+            env.state.verify_integrity(),
+            Err(StateError::StateRootMismatch)
+        ));
+    }
+
+    #[test]
+    fn seek_data_walks_one_space_in_both_directions() {
+        let env = open_env();
+        genesis(&env.state, &[GenesisAccount::new(owner(1), 100)], 1);
+        apply(
+            &env.state,
+            vec![
+                put(5, b"a", Some(b"1")),
+                put(5, b"c", Some(b"3")),
+                put(6, b"b", Some(b"x")),
+                put(4, b"z", Some(b"y")),
+            ],
+            2,
+        )
+        .unwrap();
+        let space = [5u8; 32];
+        let first = env
+            .state
+            .seek_data(&space, Bound::Unbounded, Bound::Unbounded, false)
+            .unwrap();
+        assert_eq!(first, Some((b"a".to_vec(), b"1".to_vec())));
+        let last = env
+            .state
+            .seek_data(&space, Bound::Unbounded, Bound::Unbounded, true)
+            .unwrap();
+        assert_eq!(last, Some((b"c".to_vec(), b"3".to_vec())));
+        let after_a = env
+            .state
+            .seek_data(&space, Bound::Excluded(b"a"), Bound::Unbounded, false)
+            .unwrap();
+        assert_eq!(after_a, Some((b"c".to_vec(), b"3".to_vec())));
+        let after_c = env
+            .state
+            .seek_data(&space, Bound::Excluded(b"c"), Bound::Unbounded, false)
+            .unwrap();
+        assert_eq!(after_c, None);
+        let before_a = env
+            .state
+            .seek_data(&space, Bound::Unbounded, Bound::Excluded(b"a"), true)
+            .unwrap();
+        assert_eq!(before_a, None);
+    }
+
+    #[test]
+    fn charge_fee_and_move_native_conserve_value() {
+        let env = open_env();
+        let alice = derive_account_id(&owner(1));
+        let bob = derive_account_id(&owner(2));
+        let pool = derive_account_id(&owner(3));
+        genesis(
+            &env.state,
+            &[
+                GenesisAccount::new(owner(1), 1_000),
+                GenesisAccount::new(owner(2), 0),
+                GenesisAccount::new(owner(3), 0),
+            ],
+            1,
+        );
+        apply(
+            &env.state,
+            vec![
+                StateOperation::ChargeFee {
+                    account: alice,
+                    expected_nonce: 0,
+                    validator_fee: 70,
+                    burn_fee: 30,
+                    fee_pool: pool,
+                },
+                StateOperation::MoveNative {
+                    from: alice,
+                    to: bob,
+                    amount: 400,
+                },
+            ],
+            2,
+        )
+        .unwrap();
+        let balance = |id| env.state.get_account(&id).unwrap().unwrap().native_balance();
+        assert_eq!(balance(alice), 500);
+        assert_eq!(balance(bob), 400);
+        assert_eq!(balance(pool), 70);
+        assert_eq!(env.state.get_account(&alice).unwrap().unwrap().nonce(), 1);
+        assert_eq!(env.state.get_account(&bob).unwrap().unwrap().nonce(), 0);
+
+        let before = fingerprint(&env);
+        let replay = apply(
+            &env.state,
+            vec![StateOperation::ChargeFee {
+                account: alice,
+                expected_nonce: 0,
+                validator_fee: 0,
+                burn_fee: 1,
+                fee_pool: pool,
+            }],
+            3,
+        )
+        .unwrap_err();
+        assert!(matches!(replay, StateError::NonceMismatch));
+        let overdraft = apply(
+            &env.state,
+            vec![StateOperation::MoveNative {
+                from: bob,
+                to: alice,
+                amount: 401,
+            }],
+            3,
+        )
+        .unwrap_err();
+        assert!(matches!(overdraft, StateError::InsufficientBalance));
+        let self_pool = apply(
+            &env.state,
+            vec![StateOperation::ChargeFee {
+                account: pool,
+                expected_nonce: 0,
+                validator_fee: 1,
+                burn_fee: 0,
+                fee_pool: pool,
+            }],
+            3,
+        )
+        .unwrap_err();
+        assert!(matches!(self_pool, StateError::InvalidTransfer));
+        assert_eq!(fingerprint(&env), before);
     }
 }

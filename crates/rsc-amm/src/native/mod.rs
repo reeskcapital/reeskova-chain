@@ -14,7 +14,9 @@ mod store;
 pub use bridge::{amm_asset_id, assets_asset_id, AssetsCatalog};
 pub use instruction::AmmInstruction;
 pub use runtime::{
-    sign_amm_tx, AmmExecutionResult, AmmRuntime, BlockContext, NativeAmmError,
+    sign_amm_tx, sign_asset_transfer_tx, sign_issue_asset_tx, sign_redeem_asset_tx,
+    AmmExecutionResult, AmmRuntime, BlockContext,
+    NativeAmmError,
 };
 pub use store::{AmmStore, AMM_EVENTS_KEY_PREFIX, AMM_STORE_KEYS};
 

@@ -31,7 +31,10 @@ const MAIL_PAGE: usize = 50;
 const MAX_PER_BLOCK: usize = 32;
 const MAX_TEXT: usize = 4_000;
 const MAX_CIPHER: usize = 48_000;
-const MAX_MEDIA: usize = 700_000;
+/// Tope de un archivo que viaja en base64 por `rsc_putSocialMedia` / `rsc_getSocialMedia`.
+pub const MAX_MEDIA: usize = 700_000;
+/// Tope de un archivo subido por `POST /media`. Se descarga por `GET /media/<hash>` (Caddy, con Range).
+pub const MAX_UPLOAD: usize = 50 * 1024 * 1024;
 
 const PREFIX_PROFILE: &str = "RSC/SOCIAL_PROFILE/V1";
 const PREFIX_CHAT: &str = "RSC/SOCIAL_CHAT_KEY/V1";
@@ -354,14 +357,27 @@ impl SocialBook {
     }
 
     pub fn put_media(&self, bytes: &[u8]) -> Result<String, SocialError> {
-        if bytes.is_empty() || bytes.len() > MAX_MEDIA {
+        self.store_media(bytes, MAX_MEDIA)
+    }
+
+    pub fn put_large_media(&self, bytes: &[u8]) -> Result<String, SocialError> {
+        self.store_media(bytes, MAX_UPLOAD)
+    }
+
+    fn store_media(&self, bytes: &[u8], max: usize) -> Result<String, SocialError> {
+        if bytes.is_empty() || bytes.len() > max {
             return Err(SocialError::Invalid);
         }
         let hash = hex(&rsc_crypto::hash(bytes).to_bytes());
         if let Some(dir) = &self.media_dir {
             let path = dir.join(&hash);
             if !path.exists() {
-                fs::write(&path, bytes).map_err(|_| SocialError::Internal)?;
+                // Caddy sirve esta carpeta tal cual: el archivo aparece completo o no aparece.
+                let tmp_dir = dir.with_extension("tmp");
+                fs::create_dir_all(&tmp_dir).map_err(|_| SocialError::Internal)?;
+                let tmp = tmp_dir.join(&hash);
+                fs::write(&tmp, bytes).map_err(|_| SocialError::Internal)?;
+                fs::rename(&tmp, &path).map_err(|_| SocialError::Internal)?;
             }
         } else {
             self.memory_media
@@ -370,6 +386,26 @@ impl SocialBook {
                 .insert(hash.clone(), bytes.to_vec());
         }
         Ok(hash)
+    }
+
+    /// Tamaño y primeros bytes, sin leer el archivo entero.
+    pub fn media_head(&self, hash: &str) -> Result<(u64, Vec<u8>), SocialError> {
+        if !is_sha256(hash) {
+            return Err(SocialError::Invalid);
+        }
+        if let Some(dir) = &self.media_dir {
+            use std::io::Read;
+            let mut file = fs::File::open(dir.join(hash)).map_err(|_| SocialError::NotFound)?;
+            let size = file.metadata().map_err(|_| SocialError::Internal)?.len();
+            let mut head = vec![0u8; 16];
+            let read = file.read(&mut head).map_err(|_| SocialError::Internal)?;
+            head.truncate(read);
+            Ok((size, head))
+        } else {
+            let guard = self.memory_media.lock().unwrap_or_else(|err| err.into_inner());
+            let bytes = guard.get(hash).ok_or(SocialError::NotFound)?;
+            Ok((bytes.len() as u64, bytes.iter().take(16).copied().collect()))
+        }
     }
 
     pub fn get_media(&self, hash: &str) -> Result<Vec<u8>, SocialError> {

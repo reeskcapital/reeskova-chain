@@ -2,6 +2,7 @@
 //!
 //! Esta capa traduce peticiones externas a llamadas de servicios internos.
 //! No ejecuta consenso, no firma, no accede a storage y no custodia claves.
+//! `rsc_createWallet` recibe el alta ya firmada. La frase no viaja en esa llamada.
 //!
 //! Transporte: `POST /rpc` (JSON-RPC), `GET /health` (liveness) y `GET /network`
 //! (directorio de endpoints RPC conocidos). Los hashes públicos usan hexadecimal
@@ -38,12 +39,18 @@
 //! | `rsc_getNodeLink` | lectura | ninguno | [`RpcNodeLink`] |
 //! | `rsc_createNodeLink` | escritura local | ninguno | [`RpcNodeLink`] con frase |
 //! | `rsc_linkNodeWallet` | escritura local | `seed_phrase`, o `address` + `public_key` + `signature` | [`RpcNodeLink`] |
+//! | `rsc_listTokens` | lectura | `start_after`?, `limit`?, `creator`? | fábrica verificada y página de su registro |
+//! | `rsc_getTokenBalances` | lectura | `account`, `start_after`?, `limit`? | saldos de esa cuenta en los activos del registro |
 //! | `rsc_adminRegisterAsset` | admin (feature) | `asset_id`, `decimals`, `symbol` | `null` |
 //! | `rsc_adminCreditAsset` | admin (feature) | `account`, `asset_id`, `amount` | `null` |
 //!
 //! Errores de protocolo: `-32700`, `-32600`, `-32601`, `-32602`, `-32603`.
 //! Errores de servidor: `-32000` not found, `-32001` unauthorized, `-32003` too large,
 //! `-32004` timeout, `-32005` unavailable, `-32006` transaction rejected.
+//!
+//! Los métodos de escritura local (`rsc_createNodeLink`, `rsc_linkNodeWallet`)
+//! responden `-32001` salvo que la petición llegue por loopback sin cabeceras
+//! de proxy (`x-rsc-gateway`, `x-forwarded-for`, `forwarded`, ...).
 //!
 //! `rsc_sendTransaction` exige una transacción ya firmada. Nunca acepta
 //! `private_key`, `seed_phrase` ni `mnemonic`. Los métodos `rsc_admin*` solo
@@ -274,6 +281,8 @@ pub struct RpcContext {
     pub amm: Option<Arc<dyn AmmService>>,
     /// Perfiles, feed y buzón. `None` → los métodos sociales responden `-32601`.
     pub social: Option<Arc<dyn SocialService>>,
+    /// Smart contracts. `None` → los métodos de contrato responden unavailable.
+    pub contracts: Option<Arc<dyn ContractService>>,
     /// Token esperado para `rsc_admin*` (testnet). Solo con feature `amm-admin-rpc`.
     #[cfg(feature = "amm-admin-rpc")]
     pub amm_admin_token: Option<String>,
@@ -295,9 +304,16 @@ impl RpcContext {
             consensus,
             amm: None,
             social: None,
+            contracts: None,
             #[cfg(feature = "amm-admin-rpc")]
             amm_admin_token: None,
         }
+    }
+
+    /// Conecta las lecturas de smart contracts.
+    pub fn with_contracts(mut self, contracts: Arc<dyn ContractService>) -> Self {
+        self.contracts = Some(contracts);
+        self
     }
 
     /// Conecta el servicio de activos / AMM (lecturas públicas).
@@ -321,6 +337,15 @@ impl RpcContext {
     }
 }
 
+/// Logo público de la moneda nativa. El archivo lo sirve el mismo host del explorador.
+pub const NATIVE_CURRENCY_LOGO: &str = "rsk-logo.png";
+/// Nombre de la moneda nativa.
+pub const NATIVE_CURRENCY_NAME: &str = "Reeskova";
+/// Símbolo de la moneda nativa.
+pub const NATIVE_CURRENCY_SYMBOL: &str = "RSK";
+/// Decimales de la moneda nativa.
+pub const NATIVE_CURRENCY_DECIMALS: u8 = 18;
+
 /// Información pública del proceso. Sin claves ni rutas.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcNodeInfo {
@@ -332,6 +357,25 @@ pub struct RpcNodeInfo {
     pub sync_status: String,
     pub latest_height: u64,
     pub latest_block_hash: String,
+    /// Nombre de la moneda nativa de esta cadena.
+    pub currency_name: String,
+    /// Símbolo de la moneda nativa.
+    pub currency_symbol: String,
+    /// Decimales de presentación de la moneda nativa.
+    pub currency_decimals: u8,
+    /// Logo de la moneda, relativo al host público de la cadena.
+    pub currency_logo: String,
+}
+
+impl RpcNodeInfo {
+    /// Completa la identidad de la moneda nativa.
+    pub fn with_native_currency(mut self) -> Self {
+        self.currency_name = NATIVE_CURRENCY_NAME.into();
+        self.currency_symbol = NATIVE_CURRENCY_SYMBOL.into();
+        self.currency_decimals = NATIVE_CURRENCY_DECIMALS;
+        self.currency_logo = NATIVE_CURRENCY_LOGO.into();
+        self
+    }
 }
 
 /// Endpoint RPC conocido (semilla, este nodo u otro peer).
@@ -436,6 +480,9 @@ pub struct RpcAsset {
     pub asset_id: String,
     pub decimals: u8,
     pub symbol: String,
+    /// Logo público del activo, si la cadena lo declara.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
 }
 
 /// Saldo de un activo tipado. Amount como string decimal entero.
@@ -525,7 +572,7 @@ pub struct RpcSubmitResult {
     pub transaction_hash: String,
 }
 
-/// Wallet generada por el nodo. `signing_key` y `seed_phrase` se entregan una sola vez.
+/// Wallet abierta con la frase. `signing_key` y `seed_phrase` vuelven a quien ya las trajo.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcWallet {
     pub address: String,
@@ -533,6 +580,14 @@ pub struct RpcWallet {
     pub public_key: String,
     pub signing_key: String,
     pub seed_phrase: String,
+}
+
+/// Alta de una wallet creada fuera del nodo. No lleva frase ni clave de firma.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcWalletCreated {
+    pub address: String,
+    pub account_id: String,
+    pub public_key: String,
 }
 
 /// Nodo ligado a la wallet que cobra. Sin frase ni clave.
@@ -576,14 +631,25 @@ pub trait NodeService: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    /// El nodo genera la wallet. Quien no la implementa no la ofrece.
-    fn create_wallet(&self) -> ServiceFut<'_, RpcWallet> {
+    /// Acepta un alta firmada por la wallet. El nodo no genera ni devuelve la frase.
+    fn create_wallet(
+        &self,
+        _public_key: &str,
+        _signed_transaction: &str,
+    ) -> ServiceFut<'_, RpcWalletCreated> {
         Box::pin(async { Err(ServiceError::Unavailable) })
     }
 
-    /// Crea una wallet y reserva `name`. El nombre repetido se rechaza.
-    /// `password` solo se usa para armar el verificador; no se guarda ni firma.
-    fn register_named_wallet(&self, _name: &str, _password: &str) -> ServiceFut<'_, RpcWallet> {
+    /// Reserva `name` para una wallet ya firmada. `password` solo arma el verificador.
+    /// `name_claim` es el sobre firmado del nombre. La frase no viaja.
+    fn register_named_wallet(
+        &self,
+        _name: &str,
+        _password: &str,
+        _public_key: &str,
+        _signed_transaction: &str,
+        _name_claim: &str,
+    ) -> ServiceFut<'_, RpcWalletCreated> {
         Box::pin(async { Err(ServiceError::Unavailable) })
     }
 
@@ -594,6 +660,34 @@ pub trait NodeService: Send + Sync {
         _phrase: &str,
         _password: &str,
     ) -> ServiceFut<'_, RpcWallet> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
+
+    /// Acredita en la wallet un activo ya registrado. Solo el operador ligado al nodo.
+    /// `reference` es la clave de idempotencia: repetirla no acredita dos veces.
+    fn issue_pay_asset(
+        &self,
+        _account: &str,
+        _asset: &str,
+        _amount: &str,
+        _reference: &str,
+        _public_key: &str,
+        _signature: &str,
+    ) -> ServiceFut<'_, &'static str> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
+
+    /// Quita de la wallet un activo que el usuario va a retirar fuera de la cadena.
+    /// La firma es de la propia cuenta. `reference` evita el doble débito.
+    fn redeem_pay_asset(
+        &self,
+        _account: &str,
+        _asset: &str,
+        _amount: &str,
+        _reference: &str,
+        _public_key: &str,
+        _signature: &str,
+    ) -> ServiceFut<'_, &'static str> {
         Box::pin(async { Err(ServiceError::Unavailable) })
     }
 
@@ -656,6 +750,17 @@ pub trait ChainService: Send + Sync {
     fn block_by_hash(&self, block_hash: &str) -> ServiceFut<'_, RpcBlock>;
     fn block_by_height(&self, height: u64) -> ServiceFut<'_, RpcBlock>;
     fn transaction(&self, tx_hash: &str) -> ServiceFut<'_, RpcTransaction>;
+
+    /// Transacciones incluidas donde la cuenta envía o recibe, de la más nueva a la más vieja.
+    /// `before` es el `seq` que devolvió la página anterior. Default: el nodo no indexa cuentas.
+    fn account_transactions(
+        &self,
+        _account: &str,
+        _limit: usize,
+        _before: Option<u64>,
+    ) -> ServiceFut<'_, Value> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
 }
 
 /// Recepción de transacciones ya firmadas. RPC no modifica el payload.
@@ -726,6 +831,46 @@ pub trait ConsensusService: Send + Sync {
     fn finality(&self) -> ServiceFut<'_, RpcFinality>;
 }
 
+/// Lecturas de smart contracts. Nunca escriben estado.
+pub trait ContractService: Send + Sync {
+    /// `query` del contrato con un mensaje JSON. Devuelve el JSON que responde.
+    fn query_contract(&self, contract: &str, msg: &Value) -> ServiceFut<'_, Value>;
+    /// Código, creador, etiqueta y altura de creación.
+    fn contract_info(&self, contract: &str) -> ServiceFut<'_, Value>;
+    /// Checksum, creador y tamaño de un código subido.
+    fn code_info(&self, code_id: u64) -> ServiceFut<'_, Value>;
+    /// Valor crudo de una clave del storage del contrato (hex).
+    fn contract_storage(&self, contract: &str, key: &[u8]) -> ServiceFut<'_, Value>;
+    /// Resultado de una transacción de contrato incluida.
+    fn contract_receipt(&self, tx_hash: &str) -> ServiceFut<'_, Value>;
+    /// Resumen del mercado P2P (dirección del contrato `rsc-p2p-escrow`, configuración y métricas).
+    fn p2p_market(&self) -> ServiceFut<'_, Value> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
+    /// Órdenes/trades P2P de una cuenta en el contrato `rsc-p2p-escrow`.
+    fn p2p_orders(&self, _account: &str) -> ServiceFut<'_, Value> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
+    /// Página del registro de la fábrica de tokens cuyo código verificó el nodo.
+    fn token_list(
+        &self,
+        _start_after: Option<u64>,
+        _limit: u32,
+        _creator: Option<&str>,
+    ) -> ServiceFut<'_, Value> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
+    /// Saldo de `account` en cada activo de una página del registro.
+    fn token_balances(
+        &self,
+        _account: &str,
+        _start_after: Option<u64>,
+        _limit: u32,
+    ) -> ServiceFut<'_, Value> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
+}
+
 /// Estado social. La firma la trae el teléfono. El texto de un chat no entra.
 pub trait SocialService: Send + Sync {
     fn social_profile(&self, account: &str) -> ServiceFut<'_, Value>;
@@ -755,6 +900,10 @@ pub trait SocialService: Send + Sync {
     ) -> ServiceFut<'_, Value>;
     fn social_put_media(&self, data: &str) -> ServiceFut<'_, Value>;
     fn social_get_media(&self, hash: &str) -> ServiceFut<'_, Value>;
+    /// Bytes crudos de `POST /media`. Default: unavailable.
+    fn social_put_media_bytes(&self, _bytes: Vec<u8>) -> ServiceFut<'_, Value> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
 }
 
 pub fn success(id: RpcId, result: Value) -> RpcResponse {
@@ -1167,6 +1316,10 @@ pub(crate) mod test_support {
             sync_status: "synced".into(),
             latest_height: 100,
             latest_block_hash: "aa".repeat(32),
+            currency_name: NATIVE_CURRENCY_NAME.into(),
+            currency_symbol: NATIVE_CURRENCY_SYMBOL.into(),
+            currency_decimals: NATIVE_CURRENCY_DECIMALS,
+            currency_logo: NATIVE_CURRENCY_LOGO.into(),
         }
     }
 

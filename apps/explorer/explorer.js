@@ -84,7 +84,7 @@ async function draw() {
     finishDraw();
     return;
   }
-  network.textContent = info.network_id + " · chain " + info.chain_id + " · altura " + status.latest_height;
+  network.textContent = info.network_id + " · chain " + info.chain_id + " · altura " + status.latest_height + " · " + (info.currency_symbol || "RSK");
   const current = route();
   const pageKey = current.name === "home"
     ? "home:" + status.latest_height + ":" + (certified ? certified.height : "open")

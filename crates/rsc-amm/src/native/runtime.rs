@@ -123,6 +123,31 @@ impl AmmRuntime {
         tx: &Transaction,
         ctx: BlockContext,
     ) -> Result<AmmExecutionResult, NativeAmmError> {
+        if let TransactionPayload::TransferAsset {
+            asset,
+            recipient,
+            amount,
+        } = &tx.payload
+        {
+            return self.stage_asset_transfer(batch, tx, ctx, *asset, *recipient, *amount);
+        }
+        if let TransactionPayload::IssueAsset {
+            asset,
+            recipient,
+            amount,
+            reference,
+        } = &tx.payload
+        {
+            return self.stage_issue_asset(batch, tx, ctx, *asset, *recipient, *amount, *reference);
+        }
+        if let TransactionPayload::RedeemAsset {
+            asset,
+            amount,
+            reference,
+        } = &tx.payload
+        {
+            return self.stage_redeem_asset(batch, tx, ctx, *asset, *amount, *reference);
+        }
         let instruction_bytes = match &tx.payload {
             TransactionPayload::Amm { instruction } => instruction.as_slice(),
             _ => return Err(NativeAmmError::NotAmmPayload),
@@ -288,6 +313,139 @@ impl AmmRuntime {
         })
     }
 
+    /// Transferencia de un activo entre dos cuentas de usuario.
+    ///
+    /// Mueve el saldo en `rsc-assets` y consume el nonce del emisor en el mismo
+    /// lote: o pasan las dos cosas o ninguna. Solo gasta el emisor de la
+    /// transacción; la firma la comprueba la admisión del nodo.
+    fn stage_asset_transfer(
+        &self,
+        batch: &mut StorageBatch,
+        tx: &Transaction,
+        ctx: BlockContext,
+        asset: [u8; 32],
+        recipient: AccountId,
+        amount: u128,
+    ) -> Result<AmmExecutionResult, NativeAmmError> {
+        let tx_id = tx.transaction_id();
+        let sender = tx.sender;
+        let mut assets = AssetLedger::load(&self.db).map_err(|_| NativeAmmError::Storage)?;
+        assets
+            .transfer(
+                &sender,
+                sender,
+                recipient,
+                rsc_assets::AssetId(Hash(asset)),
+                Amount(amount),
+            )
+            .map_err(crate::native::bridge::map_assets_err)?;
+
+        let root = self.state.state_root()?;
+        let version = self.state.version()?;
+        let mut transition = StateTransition::new(root, version);
+        transition.push(StateOperation::ConsumeNonce {
+            account: sender.into(),
+            expected_nonce: tx.nonce,
+        });
+        let commitment =
+            self.state
+                .stage_transition(batch, &transition, ctx.new_state_version)?;
+        assets.stage(batch);
+        Ok(AmmExecutionResult {
+            state_commitment: commitment,
+            events: Vec::new(),
+            transaction_id: *tx_id.0.as_bytes(),
+        })
+    }
+
+    /// Acredita un activo. Solo el operador guardado en `pay-issuer` puede hacerlo.
+    fn stage_issue_asset(
+        &self,
+        batch: &mut StorageBatch,
+        tx: &Transaction,
+        ctx: BlockContext,
+        asset: [u8; 32],
+        recipient: AccountId,
+        amount: u128,
+        reference: [u8; 32],
+    ) -> Result<AmmExecutionResult, NativeAmmError> {
+        let issuer = self
+            .db
+            .get(rsc_storage::ColumnFamily::Default, b"pay-issuer")
+            .map_err(|_| NativeAmmError::Storage)?
+            .ok_or(NativeAmmError::SenderMismatch)?;
+        if issuer.as_bytes() != tx.sender.0 {
+            return Err(NativeAmmError::SenderMismatch);
+        }
+        self.stage_referenced_asset(batch, tx, ctx, asset, Some(recipient), amount, reference, true)
+    }
+
+    /// Quita saldo de la cuenta emisora. El pago fuera de la cadena lo hace el operador después.
+    fn stage_redeem_asset(
+        &self,
+        batch: &mut StorageBatch,
+        tx: &Transaction,
+        ctx: BlockContext,
+        asset: [u8; 32],
+        amount: u128,
+        reference: [u8; 32],
+    ) -> Result<AmmExecutionResult, NativeAmmError> {
+        self.stage_referenced_asset(batch, tx, ctx, asset, None, amount, reference, false)
+    }
+
+    fn stage_referenced_asset(
+        &self,
+        batch: &mut StorageBatch,
+        tx: &Transaction,
+        ctx: BlockContext,
+        asset: [u8; 32],
+        recipient: Option<AccountId>,
+        amount: u128,
+        reference: [u8; 32],
+        credit: bool,
+    ) -> Result<AmmExecutionResult, NativeAmmError> {
+        let mut slot = b"pay-ref:".to_vec();
+        slot.extend_from_slice(&reference);
+        if self
+            .db
+            .get(rsc_storage::ColumnFamily::Default, &slot)
+            .map_err(|_| NativeAmmError::Storage)?
+            .is_some()
+        {
+            return Err(NativeAmmError::SenderMismatch);
+        }
+        let tx_id = tx.transaction_id();
+        let mut assets = AssetLedger::load(&self.db).map_err(|_| NativeAmmError::Storage)?;
+        let asset_id = rsc_assets::AssetId(Hash(asset));
+        if credit {
+            let to = recipient.ok_or(NativeAmmError::SenderMismatch)?;
+            assets
+                .credit(to, asset_id, Amount(amount))
+                .map_err(crate::native::bridge::map_assets_err)?;
+        } else {
+            assets
+                .debit(tx.sender, asset_id, Amount(amount))
+                .map_err(crate::native::bridge::map_assets_err)?;
+        }
+        let root = self.state.state_root()?;
+        let version = self.state.version()?;
+        let mut transition = StateTransition::new(root, version);
+        transition.push(StateOperation::ConsumeNonce {
+            account: tx.sender.into(),
+            expected_nonce: tx.nonce,
+        });
+        let commitment =
+            self.state
+                .stage_transition(batch, &transition, ctx.new_state_version)?;
+        assets.stage(batch);
+        batch.put(rsc_storage::ColumnFamily::Default, &slot, b"1");
+        Ok(AmmExecutionResult {
+            state_commitment: commitment,
+            events: Vec::new(),
+            transaction_id: *tx_id.0.as_bytes(),
+        })
+    }
+
     /// Inicializa gobernanza AMM (persiste lista de governors). Solo host/génesis.
     pub fn set_governors(&self, governors: Vec<AccountId>) -> Result<(), NativeAmmError> {
         let mut store = AmmStore::load(&self.db)?;
@@ -448,7 +606,83 @@ fn governance_from(governors: &[AccountId]) -> GovernanceAuthority {
     gov
 }
 
-/// Firma y empaqueta una instrucción AMM como transacción ledger.
+/// Firma una transferencia de activo como transacción v2 (lleva la clave en el cable).
+pub fn sign_asset_transfer_tx(
+    sender: AccountId,
+    nonce: u64,
+    asset: [u8; 32],
+    recipient: AccountId,
+    amount: u128,
+    key: &rsc_crypto::PrivateKey,
+) -> Result<Transaction, TransactionError> {
+    let mut tx = Transaction {
+        version: rsc_ledger::TRANSACTION_VERSION_V2,
+        sender,
+        nonce,
+        payload: TransactionPayload::TransferAsset {
+            asset,
+            recipient,
+            amount,
+        },
+        signature: rsc_crypto::Signature::from_bytes(&[0u8; 64]).expect("zero sig bytes"),
+    };
+    tx.sign(key)?;
+    Ok(tx)
+}
+
+/// Firma una emisión de activo como transacción v2.
+pub fn sign_issue_asset_tx(
+    sender: AccountId,
+    nonce: u64,
+    asset: [u8; 32],
+    recipient: AccountId,
+    amount: u128,
+    reference: [u8; 32],
+    key: &rsc_crypto::PrivateKey,
+) -> Result<Transaction, TransactionError> {
+    let mut tx = Transaction {
+        version: rsc_ledger::TRANSACTION_VERSION_V2,
+        sender,
+        nonce,
+        payload: TransactionPayload::IssueAsset {
+            asset,
+            recipient,
+            amount,
+            reference,
+        },
+        signature: rsc_crypto::Signature::from_bytes(&[0u8; 64]).expect("zero sig bytes"),
+    };
+    tx.sign(key)?;
+    Ok(tx)
+}
+
+/// Firma un retiro de activo como transacción v2.
+pub fn sign_redeem_asset_tx(
+    sender: AccountId,
+    nonce: u64,
+    asset: [u8; 32],
+    amount: u128,
+    reference: [u8; 32],
+    key: &rsc_crypto::PrivateKey,
+) -> Result<Transaction, TransactionError> {
+    let mut tx = Transaction {
+        version: rsc_ledger::TRANSACTION_VERSION_V2,
+        sender,
+        nonce,
+        payload: TransactionPayload::RedeemAsset {
+            asset,
+            amount,
+            reference,
+        },
+        signature: rsc_crypto::Signature::from_bytes(&[0u8; 64]).expect("zero sig bytes"),
+    };
+    tx.sign(key)?;
+    Ok(tx)
+}
+
+/// Firma y empaqueta una instrucción AMM como transacción v2.
+///
+/// El cable para el nodo es `tx.canonical_bytes_with_key(&key.public_key())`.
 pub fn sign_amm_tx(
     sender: AccountId,
     nonce: u64,
@@ -456,7 +690,7 @@ pub fn sign_amm_tx(
     key: &rsc_crypto::PrivateKey,
 ) -> Result<Transaction, TransactionError> {
     let mut tx = Transaction {
-        version: rsc_ledger::TRANSACTION_VERSION_V1,
+        version: rsc_ledger::TRANSACTION_VERSION_V2,
         sender,
         nonce,
         payload: TransactionPayload::Amm {

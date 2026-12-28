@@ -42,11 +42,56 @@ a:hover { color: #f2c56d; }
 }
 
 .mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
   color: var(--text);
   font-size: 28px;
   font-weight: 700;
   letter-spacing: -0.04em;
   text-decoration: none;
+}
+
+.coin {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  object-fit: cover;
+  background: #050505;
+  flex: none;
+}
+
+.coin-sm {
+  width: 28px;
+  height: 28px;
+}
+
+.asset-line, .balance-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.currency {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin: 8px 12px 14px;
+}
+
+.currency img {
+  width: 72px;
+  height: 72px;
+}
+
+.currency strong {
+  display: block;
+  font-size: 20px;
+}
+
+.currency span {
+  color: var(--muted);
+  font-size: 13px;
 }
 
 .brand-note {
@@ -156,7 +201,7 @@ tr:hover td { background: rgba(224, 168, 74, 0.05); }
 .ok { color: var(--ok); }
 
 main label { display: block; margin: 0 12px; }
-main input {
+main input, main select {
   width: min(720px, 100%);
   margin: 4px 0 12px;
   border: 1px solid var(--line);

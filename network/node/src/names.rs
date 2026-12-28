@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -78,6 +79,32 @@ impl NameBook {
     /// Firma el nombre con la wallet y lo deja listo para el próximo bloque.
     pub fn queue_claim(&self, wallet: &rsc_wallet::Wallet, display: &str) -> Result<(), ()> {
         let wire = sign_claim(wallet, display)?;
+        self.queue_wire(wire)
+    }
+}
+
+/// Nombre, dirección y clave pública de un sobre ya verificado.
+pub struct ClaimView {
+    pub name: String,
+    pub address: String,
+    pub account_id: String,
+    pub public_key: String,
+}
+
+/// Comprueba la firma del sobre. No lo guarda.
+pub fn read_signed_claim(wire: &[u8]) -> Result<ClaimView, ()> {
+    let claim = read_claim(wire)?;
+    Ok(ClaimView {
+        name: claim.name,
+        address: claim.address,
+        account_id: claim.account_id,
+        public_key: claim.public_key,
+    })
+}
+
+impl NameBook {
+    /// Guarda un sobre de nombre ya firmado por la wallet. La frase no entra aquí.
+    pub fn queue_wire(&self, wire: Vec<u8>) -> Result<(), ()> {
         let claim = read_claim(&wire)?;
         let (key, _) = normalize(&claim.name)?;
         if self.chain_record(&key).is_some() || self.pending_record(&key).is_some() {
@@ -352,29 +379,115 @@ pub fn accept_password(password: &str) -> Result<(), ()> {
     Ok(())
 }
 
-/// Sal aleatoria y verificador. La contraseña no sale de esta función.
-pub fn seal_password(password: &str) -> Result<(String, String), ()> {
-    accept_password(password)?;
-    let mut salt = [0u8; 16];
-    getrandom::getrandom(&mut salt).map_err(|_| ())?;
-    let hash = stretch(password, &salt);
-    Ok((hex(&salt), hex(&hash)))
+const ARGON2ID_PREFIX: &str = "$argon2id$";
+
+/// OWASP: 19 MiB, 2 pasadas, 1 hilo. Dos hashes a la vez caben en el droplet de 2 GB.
+const ARGON2_M_KIB: u32 = 19_456;
+const ARGON2_T: u32 = 2;
+const ARGON2_P: u32 = 1;
+const ARGON2_SLOTS: usize = 2;
+
+static ARGON2_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// Fallo al sellar o comprobar una contraseña.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordError {
+    /// La contraseña no cumple el formato, o el verificador no se pudo armar.
+    Rejected,
+    /// Ya hay dos Argon2 en curso. El cliente puede reintentar.
+    Busy,
 }
 
-pub fn password_matches(record: &NameRecord, password: &str) -> bool {
+struct ArgonSlot;
+
+impl ArgonSlot {
+    fn take() -> Result<Self, PasswordError> {
+        loop {
+            let current = ARGON2_ACTIVE.load(Ordering::Acquire);
+            if current >= ARGON2_SLOTS {
+                return Err(PasswordError::Busy);
+            }
+            if ARGON2_ACTIVE
+                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Ok(Self);
+            }
+        }
+    }
+}
+
+impl Drop for ArgonSlot {
+    fn drop(&mut self) {
+        ARGON2_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn argon2() -> Result<argon2::Argon2<'static>, PasswordError> {
+    let params = argon2::Params::new(ARGON2_M_KIB, ARGON2_T, ARGON2_P, None)
+        .map_err(|_| PasswordError::Rejected)?;
+    Ok(argon2::Argon2::new(
+        argon2::Algorithm::Argon2id,
+        argon2::Version::V0x13,
+        params,
+    ))
+}
+
+/// Sal aleatoria y verificador Argon2id. La contraseña no sale de esta función.
+pub fn seal_password(password: &str) -> Result<(String, String), PasswordError> {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    accept_password(password).map_err(|_| PasswordError::Rejected)?;
+    let _slot = ArgonSlot::take()?;
+    let mut salt = [0u8; 16];
+    getrandom::getrandom(&mut salt).map_err(|_| PasswordError::Rejected)?;
+    let encoded = SaltString::encode_b64(&salt).map_err(|_| PasswordError::Rejected)?;
+    let phc = argon2()
+        .and_then(|hasher| {
+            hasher
+                .hash_password(password.as_bytes(), &encoded)
+                .map_err(|_| PasswordError::Rejected)
+        })?
+        .to_string();
+    Ok((hex(&salt), phc))
+}
+
+/// El verificador es del formato viejo (SHA-256 iterado) y conviene rehacerlo.
+pub fn needs_rehash(record: &NameRecord) -> bool {
+    !record.password_hash.is_empty() && !record.password_hash.starts_with(ARGON2ID_PREFIX)
+}
+
+pub fn password_matches(record: &NameRecord, password: &str) -> Result<bool, PasswordError> {
+    if record.password_hash.starts_with(ARGON2ID_PREFIX) {
+        use argon2::password_hash::{PasswordHash, PasswordVerifier};
+        let Ok(parsed) = PasswordHash::new(&record.password_hash) else {
+            return Ok(false);
+        };
+        let Ok(params) = argon2::Params::try_from(&parsed) else {
+            return Ok(false);
+        };
+        // Un verificador guardado no puede pedir más memoria que la que usamos al sellar.
+        if params.m_cost() > ARGON2_M_KIB || params.t_cost() > ARGON2_T || params.p_cost() > ARGON2_P
+        {
+            return Ok(false);
+        }
+        let _slot = ArgonSlot::take()?;
+        return Ok(argon2()
+            .map(|hasher| hasher.verify_password(password.as_bytes(), &parsed).is_ok())
+            .unwrap_or(false));
+    }
     if record.password_salt.is_empty() || record.password_hash.is_empty() {
-        return false;
+        return Ok(false);
     }
     let salt = match unhex(&record.password_salt) {
         Some(salt) if salt.len() == 16 => salt,
-        _ => return false,
+        _ => return Ok(false),
     };
     let expected = match unhex(&record.password_hash) {
         Some(hash) if hash.len() == 32 => hash,
-        _ => return false,
+        _ => return Ok(false),
     };
     let actual = stretch(password, &salt);
-    same(&actual, &expected)
+    Ok(same(&actual, &expected))
 }
 
 fn stretch(password: &str, salt: &[u8]) -> [u8; 32] {
@@ -483,8 +596,39 @@ mod tests {
             password_salt: salt,
             password_hash: hash,
         };
-        assert!(password_matches(&record, "clave-segura"));
-        assert!(!password_matches(&record, "otra-clave"));
+        assert!(record.password_hash.starts_with(ARGON2ID_PREFIX));
+        assert!(!needs_rehash(&record));
+        assert!(password_matches(&record, "clave-segura").unwrap());
+        assert!(!password_matches(&record, "otra-clave").unwrap());
+    }
+
+    #[test]
+    fn legacy_verifier_still_opens_and_asks_for_rehash() {
+        let salt = [7u8; 16];
+        let record = NameRecord {
+            name: "Ana Costa".to_string(),
+            address: "rsc00".to_string(),
+            account_id: "aa".to_string(),
+            public_key: "bb".to_string(),
+            password_salt: hex(&salt),
+            password_hash: hex(&stretch("clave-vieja", &salt)),
+        };
+        assert!(needs_rehash(&record));
+        assert!(password_matches(&record, "clave-vieja").unwrap());
+        assert!(!password_matches(&record, "otra-clave").unwrap());
+    }
+
+    #[test]
+    fn oversized_argon_params_are_rejected_without_hashing() {
+        let record = NameRecord {
+            name: "Ana Costa".to_string(),
+            address: "rsc00".to_string(),
+            account_id: "aa".to_string(),
+            public_key: "bb".to_string(),
+            password_salt: "00".repeat(16),
+            password_hash: "argon2id$v=19$m=1048576,t=2,p=1$c2FsdHNhbHQ$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+        };
+        assert!(!password_matches(&record, "clave-segura").unwrap());
     }
 
     #[test]
@@ -526,8 +670,8 @@ mod tests {
         book.replace_password("Ana Costa", &wallet.account_id_hex(), next_salt, next_hash)
             .unwrap();
         let record = book.lookup("Ana Costa").unwrap();
-        assert!(password_matches(&record, "clave-nueva"));
-        assert!(!password_matches(&record, "clave-vieja"));
+        assert!(password_matches(&record, "clave-nueva").unwrap());
+        assert!(!password_matches(&record, "clave-vieja").unwrap());
         let wire = sign_claim(&wallet, "Ana Costa").unwrap();
         let text = String::from_utf8_lossy(&wire);
         assert!(!text.contains("clave-nueva"));

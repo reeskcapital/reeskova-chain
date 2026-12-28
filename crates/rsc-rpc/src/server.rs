@@ -10,14 +10,15 @@
 //! cambian de status por método.
 
 use axum::body::Bytes;
-use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
+use axum::http::{header, Extensions, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
 use axum::Router;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::net::{IpAddr, SocketAddr};
 use tokio::net::TcpListener;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
@@ -58,8 +59,12 @@ impl RpcServer {
         let listener = TcpListener::bind(self.config.bind_address)
             .await
             .map_err(RpcServerError::Bind)?;
-        axum::serve(listener, self.router())
-            .with_graceful_shutdown(shutdown_signal())
+        axum::serve(
+            listener,
+            self.router()
+                .into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown_signal())
             .await
             .map_err(RpcServerError::Serve)
     }
@@ -94,6 +99,16 @@ pub fn build_router(ctx: RpcContext, config: RpcConfig) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             timeout,
         ))
+        .merge(
+            Router::new()
+                .route("/media", post(media_upload).get(method_not_allowed))
+                .layer(DefaultBodyLimit::max(MEDIA_UPLOAD_MAX))
+                .layer(RequestBodyLimitLayer::new(MEDIA_UPLOAD_MAX))
+                .layer(TimeoutLayer::with_status_code(
+                    StatusCode::REQUEST_TIMEOUT,
+                    MEDIA_UPLOAD_TIMEOUT,
+                )),
+        )
         .with_state(state);
     if let Some(layer) = cors {
         router = router.layer(layer);
@@ -187,6 +202,27 @@ async fn network_directory(State(state): State<AppState>) -> Response {
 
 async fn method_not_allowed() -> impl IntoResponse {
     StatusCode::METHOD_NOT_ALLOWED
+}
+
+/// Tope de `POST /media`. El nodo vuelve a comprobarlo al guardar.
+const MEDIA_UPLOAD_MAX: usize = 50 * 1024 * 1024;
+const MEDIA_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Foto o video en bytes crudos. Responde `{hash, url}`; se descarga por `GET /media/<hash>`.
+async fn media_upload(State(state): State<AppState>, body: Bytes) -> Response {
+    let Some(social) = state.ctx.social.as_ref() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if body.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "empty" }))).into_response();
+    }
+    match social.social_put_media_bytes(body.to_vec()).await {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(crate::ServiceError::InvalidState) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({ "error": "invalid media" }))).into_response()
+        }
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 /// API HTTP del swap (AMM). Misma cadena que `/rpc`, rutas propias para la app.
@@ -325,12 +361,18 @@ async fn swap_call(state: &AppState, method: &str, params: Value) -> Response {
     }
 }
 
-async fn rpc_entry(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn rpc_entry(
+    State(state): State<AppState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if !content_type_ok(&headers) {
         return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     }
     let meta = RpcCallMeta {
         admin_token: extract_admin_token(&headers),
+        local: direct_local(&extensions, &headers),
     };
     match tokio::time::timeout(
         state.config.request_timeout,
@@ -341,6 +383,30 @@ async fn rpc_entry(State(state): State<AppState>, headers: HeaderMap, body: Byte
         Ok(resp) => resp,
         Err(_) => json_rpc_http(failure(RpcId::Null, RpcError::Timeout)),
     }
+}
+
+/// Cabeceras que pone un proxy. Con cualquiera de ellas la petición viene de fuera.
+const PROXY_HEADERS: [&str; 5] = [
+    "x-rsc-gateway",
+    "x-forwarded-for",
+    "x-real-ip",
+    "forwarded",
+    "via",
+];
+
+/// Loopback directo: el socket es local y ningún proxy reenvió la petición.
+/// Sin `ConnectInfo` (router en tests, otro transporte) no es local.
+fn direct_local(extensions: &Extensions, headers: &HeaderMap) -> bool {
+    let Some(ConnectInfo(peer)) = extensions.get::<ConnectInfo<SocketAddr>>() else {
+        return false;
+    };
+    let loopback = match peer.ip() {
+        IpAddr::V4(ip) => ip.is_loopback(),
+        IpAddr::V6(ip) => ip
+            .to_ipv4_mapped()
+            .map_or(ip.is_loopback(), |mapped| mapped.is_loopback()),
+    };
+    loopback && !PROXY_HEADERS.iter().any(|name| headers.contains_key(*name))
 }
 
 fn extract_admin_token(headers: &HeaderMap) -> Option<String> {
@@ -852,5 +918,42 @@ mod tests {
             .unwrap();
         let acao = res.headers().get("access-control-allow-origin");
         assert!(acao.is_none() || acao.unwrap() != "*");
+    }
+
+    async fn post_link(peer: Option<SocketAddr>, proxy_header: Option<&str>) -> i64 {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/rpc")
+            .header("content-type", "application/json");
+        if let Some(name) = proxy_header {
+            request = request.header(name, "203.0.113.9");
+        }
+        let mut request = request
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":1,"method":"rsc_createNodeLink","params":{}}"#,
+            ))
+            .unwrap();
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(ConnectInfo(peer));
+        }
+        let res = app().oneshot(request).await.unwrap();
+        let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        v["error"]["code"].as_i64().unwrap()
+    }
+
+    #[tokio::test]
+    async fn node_link_only_answers_direct_loopback() {
+        let loopback: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:127.0.0.1]:50000".parse().unwrap();
+        let remote: SocketAddr = "203.0.113.9:50000".parse().unwrap();
+        // El mock no implementa el enlace: pasar la puerta es -32005, no -32001.
+        assert_eq!(post_link(Some(loopback), None).await, -32005);
+        assert_eq!(post_link(Some(mapped), None).await, -32005);
+        assert_eq!(post_link(None, None).await, -32001);
+        assert_eq!(post_link(Some(remote), None).await, -32001);
+        for header in PROXY_HEADERS {
+            assert_eq!(post_link(Some(loopback), Some(header)).await, -32001);
+        }
     }
 }

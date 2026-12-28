@@ -21,7 +21,9 @@ use rsc_core::{AccountId, BlockHash, BlockHeight, Hash, Nonce, Timestamp};
 use rsc_execution::{ExecutionConfig, ExecutionEngine};
 use rsc_genesis::GenesisAllocationCategory;
 use rsc_genesis::{Genesis, NetworkParameters};
-use rsc_ledger::{Ledger, Transaction, TransactionPayload, TRANSACTION_VERSION_V1};
+use rsc_ledger::{
+    Ledger, Transaction, TransactionPayload, TRANSACTION_VERSION_V1, TRANSACTION_VERSION_V2,
+};
 use rsc_mempool::{
     Mempool, MempoolConfig, MempoolError, MempoolTransaction, MempoolValidationError,
     MempoolValidator, NonceLookupError, PendingNonceProvider,
@@ -39,7 +41,8 @@ use rsc_rpc::{
     SocialService,
     RpcBalance, RpcBlock, RpcConfig, RpcContext, RpcEndpoint, RpcFinality, RpcLpPosition,
     RpcNodeInfo, RpcNodeLink, RpcPool, RpcServer, RpcStatus, RpcSubmitResult, RpcSwapQuote,
-    RpcTransaction, RpcValidator, ServiceError, ServiceFut, StateService, TransactionService,
+    RpcTransaction, RpcValidator, RpcWalletCreated, ServiceError, ServiceFut, StateService,
+    TransactionService,
 };
 use rsc_state::derive_account_id;
 use rsc_state::{
@@ -47,6 +50,8 @@ use rsc_state::{
 };
 use rsc_storage::{ColumnFamily, DatabaseConfig, RscDatabase, StorageBatch, StorageError};
 
+mod account_tx;
+mod contracts;
 mod mesh;
 mod names;
 mod social;
@@ -119,8 +124,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// `rsc-nodo-red.exe` es el mismo programa con otro nombre: copia la cadena,
-/// liga la wallet y sella cuando el productor público lleva un rato callado.
+/// `rsc-nodo-red`, `rsc-nodo-red-mobile` y `librsc_nodo_red` son el mismo
+/// programa con otro nombre: copia la cadena, liga la wallet y sella cuando
+/// el productor público lleva un rato callado.
 fn arm_network_keeper() {
     let Ok(path) = std::env::current_exe() else {
         return;
@@ -128,7 +134,8 @@ fn arm_network_keeper() {
     let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
         return;
     };
-    if stem.eq_ignore_ascii_case("rsc-nodo-red") {
+    let name = stem.to_ascii_lowercase();
+    if name == "rsc-nodo-red" || name == "rsc-nodo-red-mobile" || name == "librsc_nodo_red" {
         std::env::set_var("RSC_KEEP_NETWORK", "1");
     }
 }
@@ -153,6 +160,8 @@ fn run() -> Result<(), String> {
     let (state, store) = share_database(db).map_err(|err| err.to_string())?;
     ensure_tip(&state, &store, &config)?;
     ensure_usdt_pool(&store, &config)?;
+    ensure_pay_assets(&store)?;
+    persist_pay_issuer(&store, &config.data_dir)?;
     eprintln!("leyendo la cadena");
     rebuild_ledger(&store)?;
     eprintln!("cadena leída");
@@ -393,6 +402,35 @@ fn ensure_usdt_pool(store: &RocksDbChainStore, config: &Config) -> Result<(), St
     Ok(())
 }
 
+/// Guarda la cuenta del operador. Las emisiones en bloque solo las firma esa cuenta.
+fn persist_pay_issuer(store: &RocksDbChainStore, data_dir: &str) -> Result<(), String> {
+    let Some(proof) = load_operator(&operator_path(data_dir))? else {
+        return Ok(());
+    };
+    store
+        .database()
+        .put(
+            ColumnFamily::Default,
+            b"pay-issuer",
+            &proof.account_id(),
+        )
+        .map_err(|err| err.to_string())
+}
+
+/// Registra las monedas de Reeskova Pay (BRL, USD, USDC, BTC) si todavía no están.
+///
+/// Solo registra el activo: no emite saldo. Los saldos entran por transacciones firmadas.
+fn ensure_pay_assets(store: &RocksDbChainStore) -> Result<(), String> {
+    let db = store.database();
+    let state = State::open(Arc::clone(&db)).map_err(|err| err.to_string())?;
+    let runtime = AmmRuntime::new(db, state);
+    for (symbol, decimals) in rsc_genesis::PAY_ASSETS {
+        let asset = rsc_amm::AssetId(rsc_genesis::pay_asset_id(symbol));
+        register_swap_asset(&runtime, asset, decimals, symbol)?;
+    }
+    Ok(())
+}
+
 fn register_swap_asset(
     runtime: &AmmRuntime,
     asset: rsc_amm::AssetId,
@@ -472,6 +510,7 @@ fn push_transfer_operation(
 
 struct ChainAdmission {
     state: State,
+    db: Arc<RscDatabase>,
     minimum_fee: u128,
 }
 
@@ -482,7 +521,9 @@ impl MempoolValidator for ChainAdmission {
     ) -> Result<MempoolTransaction, MempoolValidationError> {
         let transaction = Transaction::from_canonical_bytes(raw_transaction)
             .map_err(|_| MempoolValidationError::InvalidTransaction)?;
-        if transaction.version != TRANSACTION_VERSION_V1 {
+        // La red solo admite v2: lleva la clave pública y se puede comprobar la firma.
+        // v1 no trae clave; aceptarla dejaría gastar la cuenta de cualquiera.
+        if transaction.version != TRANSACTION_VERSION_V2 {
             return Err(MempoolValidationError::ValidationFailed);
         }
         match &transaction.payload {
@@ -500,9 +541,86 @@ impl MempoolValidator for ChainAdmission {
             Ok(None) => return Err(MempoolValidationError::ValidationFailed),
             Err(_) => return Err(MempoolValidationError::ValidationUnavailable),
         };
+        // La clave del cable tiene que ser la dueña de la cuenta y la firma tiene que cubrir
+        // el cuerpo. Sin esto cualquiera podría firmar en nombre de otra cuenta.
+        let verified = Transaction::from_verified_wire(raw_transaction, &account.owner_key_id())
+            .map_err(|_| MempoolValidationError::ValidationFailed)?;
+        if verified != transaction {
+            return Err(MempoolValidationError::ValidationFailed);
+        }
+        if let TransactionPayload::IssueAsset {
+            asset,
+            recipient,
+            amount,
+            reference,
+        } = &transaction.payload
+        {
+            let issuer = self
+                .db
+                .get(ColumnFamily::Default, b"pay-issuer")
+                .map_err(|_| MempoolValidationError::ValidationUnavailable)?;
+            let Some(issuer) = issuer else {
+                return Err(MempoolValidationError::ValidationFailed);
+            };
+            if issuer.as_bytes() != transaction.sender.0 {
+                return Err(MempoolValidationError::ValidationFailed);
+            }
+            let recipient_id = rsc_state::AccountId::from(*recipient);
+            if self
+                .state
+                .get_account(&recipient_id)
+                .map_err(|_| MempoolValidationError::ValidationUnavailable)?
+                .is_none()
+            {
+                return Err(MempoolValidationError::ValidationFailed);
+            }
+            let assets = rsc_assets::AssetLedger::load(&self.db)
+                .map_err(|_| MempoolValidationError::ValidationUnavailable)?;
+            if !assets.is_registered(&rsc_assets::AssetId(Hash(*asset)))
+                || pay_reference_used(&self.db, reference)?
+            {
+                return Err(MempoolValidationError::ValidationFailed);
+            }
+            let _ = amount;
+        }
+        if let TransactionPayload::RedeemAsset {
+            asset,
+            amount,
+            reference,
+        } = &transaction.payload
+        {
+            let assets = rsc_assets::AssetLedger::load(&self.db)
+                .map_err(|_| MempoolValidationError::ValidationUnavailable)?;
+            let asset_id = rsc_assets::AssetId(Hash(*asset));
+            if !assets.is_registered(&asset_id)
+                || assets.balance_of(&transaction.sender, &asset_id).0 < *amount
+                || pay_reference_used(&self.db, reference)?
+            {
+                return Err(MempoolValidationError::ValidationFailed);
+            }
+        }
+        if let TransactionPayload::TransferAsset { asset, amount, .. } = &transaction.payload {
+            let assets = rsc_assets::AssetLedger::load(&self.db)
+                .map_err(|_| MempoolValidationError::ValidationUnavailable)?;
+            let asset_id = rsc_assets::AssetId(Hash(*asset));
+            if !assets.is_registered(&asset_id)
+                || assets.balance_of(&transaction.sender, &asset_id).0 < *amount
+            {
+                return Err(MempoolValidationError::ValidationFailed);
+            }
+        }
         if let TransactionPayload::Transfer { amount, .. } = &transaction.payload {
             let debit = amount
                 .checked_add(self.minimum_fee)
+                .ok_or(MempoolValidationError::ValidationFailed)?;
+            if account.native_balance() < debit {
+                return Err(MempoolValidationError::ValidationFailed);
+            }
+        }
+        if let TransactionPayload::Contract { call } = &transaction.payload {
+            Transaction::from_verified_wire(raw_transaction, &account.owner_key_id())
+                .map_err(|_| MempoolValidationError::ValidationFailed)?;
+            let debit = contracts::admission_debit(call, self.minimum_fee)
                 .ok_or(MempoolValidationError::ValidationFailed)?;
             if account.native_balance() < debit {
                 return Err(MempoolValidationError::ValidationFailed);
@@ -534,6 +652,7 @@ fn open_pool(store: &RocksDbChainStore) -> Result<(Arc<Mempool>, ExecutionEngine
         .unwrap_or(0);
     let admission = Arc::new(ChainAdmission {
         state: State::open(store.database()).map_err(|err| err.to_string())?,
+        db: store.database(),
         minimum_fee,
     });
     let pool = Arc::new(Mempool::new(
@@ -740,7 +859,13 @@ fn commit_ready_with(
     if pending.hash != rsc_core::TransactionId(Hash(*id.0.as_bytes())) {
         return Err("hash distinto".into());
     }
-    if matches!(&transaction.payload, TransactionPayload::Amm { .. }) {
+    if matches!(
+        &transaction.payload,
+        TransactionPayload::Amm { .. }
+            | TransactionPayload::TransferAsset { .. }
+            | TransactionPayload::IssueAsset { .. }
+            | TransactionPayload::RedeemAsset { .. }
+    ) {
         return commit_ready_amm(
             state,
             store,
@@ -748,6 +873,17 @@ fn commit_ready_with(
             &transaction,
             &pending.raw_transaction,
             proposer,
+        );
+    }
+    if contracts::is_contract(&transaction) {
+        return contracts::commit_ready_contract(
+            state,
+            store,
+            pool,
+            &transaction,
+            &pending.raw_transaction,
+            proposer,
+            social_wires,
         );
     }
     let TransactionPayload::Transfer { recipient, amount } = transaction.payload.clone() else {
@@ -947,6 +1083,62 @@ fn commit_ready_amm(
     let pending_hash = rsc_core::TransactionId(Hash(*id.0.as_bytes()));
     pool.remove_committed(&[pending_hash]);
     Ok(())
+}
+
+/// Tope de altas pendientes. Cada una espera a un bloque; sin tope la cola crece sin límite.
+const MAX_PENDING_OPENINGS: usize = 256;
+
+fn opening_from_client(public_key: &str, signed_transaction: &str) -> Result<WalletOpening, ServiceError> {
+    let key_bytes = decode_hex(public_key).map_err(|_| ServiceError::InvalidState)?;
+    let public_key: [u8; 32] = key_bytes.try_into().map_err(|_| ServiceError::InvalidState)?;
+    let raw = decode_hex(signed_transaction).map_err(|_| ServiceError::InvalidState)?;
+    let public = rsc_crypto::PublicKey::from_bytes(&public_key).map_err(|_| ServiceError::InvalidState)?;
+    let transaction =
+        Transaction::from_canonical_bytes(&raw).map_err(|_| ServiceError::InvalidTransaction)?;
+    transaction
+        .validate(&public)
+        .map_err(|_| ServiceError::InvalidTransaction)?;
+    let TransactionPayload::CreateAccount { owner_key_id } = transaction.payload else {
+        return Err(ServiceError::InvalidTransaction);
+    };
+    if owner_key_id != public.key_id() || transaction.nonce != 0 {
+        return Err(ServiceError::InvalidTransaction);
+    }
+    let derived = rsc_state::derive_account_id(&owner_key_id);
+    if transaction.sender.0 != *derived.as_bytes() {
+        return Err(ServiceError::InvalidTransaction);
+    }
+    Ok(WalletOpening { public_key, raw })
+}
+
+fn queue_opening(
+    queue: &Mutex<VecDeque<WalletOpening>>,
+    opening: WalletOpening,
+) -> Result<(), ServiceError> {
+    let mut guard = queue.lock().map_err(|_| ServiceError::Internal)?;
+    if guard.len() >= MAX_PENDING_OPENINGS {
+        return Err(ServiceError::Unavailable);
+    }
+    guard.push_back(opening);
+    Ok(())
+}
+
+fn created_wallet(opening: &WalletOpening) -> RpcWalletCreated {
+    let public = rsc_crypto::PublicKey::from_bytes(&opening.public_key)
+        .expect("opening_from_client already checked the key");
+    let account = rsc_state::derive_account_id(&public.key_id());
+    RpcWalletCreated {
+        address: format!("rsc{}", encode_hex(account.as_bytes())),
+        account_id: encode_hex(account.as_bytes()),
+        public_key: encode_hex(&opening.public_key),
+    }
+}
+
+fn password_error(err: names::PasswordError) -> ServiceError {
+    match err {
+        names::PasswordError::Busy => ServiceError::Unavailable,
+        names::PasswordError::Rejected => ServiceError::InvalidState,
+    }
 }
 
 fn creation_transaction(wallet: &rsc_wallet::Wallet) -> Result<WalletOpening, String> {
@@ -1870,19 +2062,58 @@ fn validator_key_path(data_dir: &str) -> PathBuf {
     PathBuf::from(data_dir).join("validator.key")
 }
 
-fn load_or_create_validator_key(data_dir: &str) -> Result<rsc_crypto::PrivateKey, String> {
-    let path = validator_key_path(data_dir);
+/// Escribe un secreto sin dejarlo a medias: temporal nuevo, `0600` en Unix, fsync, rename.
+fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
+    let mut name = path.file_name().ok_or("ruta sin nombre")?.to_os_string();
+    name.push(".tmp");
+    let temporary = path.with_file_name(name);
+    let _ = std::fs::remove_file(&temporary);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&temporary).map_err(|err| err.to_string())?;
+    file.write_all(bytes).map_err(|err| err.to_string())?;
+    file.sync_all().map_err(|err| err.to_string())?;
+    drop(file);
+    std::fs::rename(&temporary, path).map_err(|err| err.to_string())
+}
+
+/// Un secreto que otros usuarios del sistema pueden leer pasa a `0600`.
+fn restrict_secret_file(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)
+            .map_err(|err| err.to_string())?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|err| err.to_string())?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn load_or_create_validator_key(data_dir: &str) -> Result<rsc_crypto::PrivateKey, String> {
+    let path = validator_key_path(data_dir);
     if path.exists() {
+        restrict_secret_file(&path)?;
         let bytes = std::fs::read(&path).map_err(|err| err.to_string())?;
         return rsc_crypto::PrivateKey::from_bytes(&bytes).map_err(|err| err.to_string());
     }
     let key = rsc_crypto::PrivateKey::generate().map_err(|err| err.to_string())?;
-    let temporary = path.with_extension("key.tmp");
-    std::fs::write(&temporary, key.to_bytes()).map_err(|err| err.to_string())?;
-    std::fs::rename(&temporary, &path).map_err(|err| err.to_string())?;
+    write_secret_file(&path, &key.to_bytes())?;
     Ok(key)
 }
 
@@ -2506,6 +2737,7 @@ struct NodeRpc {
     operator_path: PathBuf,
     operator: Mutex<Option<rsc_wallet::operator::OperatorProof>>,
     social: Arc<social::SocialBook>,
+    account_txs: account_tx::AccountTxBook,
 }
 
 #[cfg(test)]
@@ -2552,6 +2784,10 @@ fn shared_chain(
         PathBuf::from(&config.data_dir).join("wallet-names.json"),
     ));
     replay_names(&names, &store);
+    let account_txs = account_tx::AccountTxBook::default();
+    if let Err(err) = account_txs.catch_up(&store) {
+        eprintln!("historial de cuentas: {err}");
+    }
     let chain = Arc::new(Mutex::new(ChainBody {
         state,
         store,
@@ -2581,6 +2817,7 @@ fn shared_chain(
         operator_path: operator_path(&config.data_dir),
         operator: Mutex::new(operator),
         social: Arc::clone(&social),
+        account_txs,
     });
     let context = RpcContext::new(
         Arc::clone(&node) as Arc<dyn NodeService>,
@@ -2590,7 +2827,8 @@ fn shared_chain(
         Arc::clone(&node) as Arc<dyn ConsensusService>,
     )
     .with_amm(Arc::clone(&node) as Arc<dyn AmmService>)
-    .with_social(Arc::clone(&node) as Arc<dyn SocialService>);
+    .with_social(Arc::clone(&node) as Arc<dyn SocialService>)
+    .with_contracts(Arc::clone(&node) as Arc<dyn rsc_rpc::ContractService>);
     #[cfg(feature = "amm-admin-rpc")]
     let context = match &config.amm_admin_token {
         Some(token) => context.with_amm_admin_token(token.clone()),
@@ -3110,13 +3348,17 @@ fn serve_rpc(
     let committee = consensus.is_some();
     let operator_file = operator_path(&config.data_dir);
     let mut operator = load_operator(&operator_file)?;
+    let saved_phrase = std::path::Path::new(&config.data_dir).join("frase.txt");
+    if saved_phrase.exists() {
+        restrict_secret_file(&saved_phrase)?;
+    }
     let mut first_opening = None;
     if config.join_public && operator.is_none() {
         let (wallet, proof) = rsc_wallet::operator::OperatorProof::create()
             .map_err(|err| err.to_string())?;
         save_operator(&operator_file, &proof)?;
         let phrase_path = std::path::Path::new(&config.data_dir).join("frase.txt");
-        std::fs::write(&phrase_path, wallet.seed_phrase()).map_err(|err| err.to_string())?;
+        write_secret_file(&phrase_path, wallet.seed_phrase().as_bytes())?;
         println!("wallet {}", proof.address());
         println!("frase {}", wallet.seed_phrase());
         println!("guardada en {}", phrase_path.display());
@@ -3365,6 +3607,143 @@ impl NodeRpc {
         self.chain.lock().map_err(|_| ServiceError::Internal)
     }
 
+    /// Emite (`issue`) o retira saldo de un activo en la wallet.
+    ///
+    /// La emisión la firma el operador ligado a este nodo. El retiro lo firma la
+    /// propia cuenta. `reference` queda guardada: la misma referencia no mueve saldo dos veces.
+    fn settle_pay_asset(
+        &self,
+        issue: bool,
+        account: &str,
+        asset: &str,
+        amount: &str,
+        reference: &str,
+        public_key: &str,
+        signature: &str,
+    ) -> ServiceFut<'_, &'static str> {
+        let account_id = match parse_account_id(account) {
+            Ok(account_id) => account_id,
+            Err(err) => return failed(err),
+        };
+        let asset_id = match parse_amm_asset_id(asset) {
+            Ok(asset_id) => asset_id,
+            Err(err) => return failed(err),
+        };
+        let amount = match amount.parse::<u128>() {
+            Ok(amount) if amount > 0 => amount,
+            _ => return failed(ServiceError::InvalidState),
+        };
+        if !pay_reference_ok(reference) {
+            return failed(ServiceError::InvalidState);
+        }
+        let key_bytes = match decode_hex(public_key) {
+            Ok(bytes) => bytes,
+            Err(_) => return failed(ServiceError::InvalidState),
+        };
+        let public_key = match rsc_crypto::PublicKey::from_bytes(&key_bytes) {
+            Ok(key) => key,
+            Err(_) => return failed(ServiceError::InvalidState),
+        };
+        let signature_bytes = match decode_hex(signature) {
+            Ok(bytes) => bytes,
+            Err(_) => return failed(ServiceError::InvalidState),
+        };
+        let signature = match rsc_crypto::Signature::from_bytes(&signature_bytes) {
+            Ok(signature) => signature,
+            Err(_) => return failed(ServiceError::InvalidState),
+        };
+        let kind = if issue { "ISSUE" } else { "REDEEM" };
+        let message = format!(
+            "RSC/PAY-{kind}/V1\n{}\n{}\n{amount}\n{reference}",
+            hex_lower(&account_id.0),
+            hex_lower(&asset_id.0 .0),
+        );
+        if rsc_crypto::verify(
+            &public_key,
+            rsc_crypto::CryptoDomain::AccountIdentity,
+            message.as_bytes(),
+            &signature,
+        )
+        .is_err()
+        {
+            return failed(ServiceError::InvalidState);
+        }
+        let chain = match self.lock_chain() {
+            Ok(chain) => chain,
+            Err(err) => return failed(err),
+        };
+        let db = chain.store.database();
+        let state = match State::open(Arc::clone(&db)) {
+            Ok(state) => state,
+            Err(_) => return failed(ServiceError::Internal),
+        };
+        let stored = match state.get_account(&account_id.into()) {
+            Ok(Some(stored)) => stored,
+            Ok(None) => return failed(ServiceError::NotFound),
+            Err(_) => return failed(ServiceError::Internal),
+        };
+        if issue {
+            let operator = match self.operator.lock() {
+                Ok(operator) => operator,
+                Err(_) => return failed(ServiceError::Internal),
+            };
+            let Some(proof) = operator.as_ref() else {
+                return failed(ServiceError::Unavailable);
+            };
+            if proof.public_key() != public_key.to_bytes() {
+                return failed(ServiceError::InvalidState);
+            }
+        } else if stored.owner_key_id() != public_key.key_id()
+            || account_id_from_public(&public_key) != account_id.0
+        {
+            return failed(ServiceError::InvalidState);
+        }
+        let runtime = AmmRuntime::new(Arc::clone(&db), state);
+        let assets = match runtime.load_assets() {
+            Ok(assets) => assets,
+            Err(_) => return failed(ServiceError::Internal),
+        };
+        if !assets.is_registered(&rsc_amm::native::assets_asset_id(asset_id)) {
+            return failed(ServiceError::InvalidState);
+        }
+        let slot = format!("pay-ref:{reference}");
+        let record = format!(
+            "{}:{}:{}:{amount}",
+            if issue { "issue" } else { "redeem" },
+            hex_lower(&account_id.0),
+            hex_lower(&asset_id.0 .0),
+        );
+        match db.get(ColumnFamily::Default, slot.as_bytes()) {
+            Ok(Some(previous)) if previous.as_bytes() == record.as_bytes() => {
+                return ready("already");
+            }
+            Ok(Some(_)) => return failed(ServiceError::InvalidState),
+            Ok(None) => {}
+            Err(_) => return failed(ServiceError::Internal),
+        }
+        let moved = if issue {
+            runtime.credit_asset(account_id, asset_id, rsc_core::Amount(amount))
+        } else {
+            runtime.debit_asset(account_id, asset_id, rsc_core::Amount(amount))
+        };
+        if let Err(err) = moved {
+            return failed(map_native_amm_err(err));
+        }
+        if db
+            .put(ColumnFamily::Default, slot.as_bytes(), record.as_bytes())
+            .is_err()
+        {
+            let undone = if issue {
+                runtime.debit_asset(account_id, asset_id, rsc_core::Amount(amount))
+            } else {
+                runtime.credit_asset(account_id, asset_id, rsc_core::Amount(amount))
+            };
+            let _ = undone;
+            return failed(ServiceError::Internal);
+        }
+        ready(if issue { "credited" } else { "redeemed" })
+    }
+
     fn open_amm_runtime(
         &self,
     ) -> Result<(std::sync::MutexGuard<'_, ChainBody>, AmmRuntime), ServiceError> {
@@ -3380,10 +3759,19 @@ impl NodeRpc {
         let ledger = runtime.load_assets().map_err(|_| ServiceError::Internal)?;
         Ok(ledger
             .registered_assets()
-            .map(|(id, meta)| RpcAsset {
-                asset_id: encode_hex(id.as_bytes()),
-                decimals: meta.decimals,
-                symbol: asset_symbol(&meta.symbol),
+            .map(|(id, meta)| {
+                let symbol = asset_symbol(&meta.symbol);
+                let logo = if symbol == rsc_rpc::NATIVE_CURRENCY_SYMBOL {
+                    Some(rsc_rpc::NATIVE_CURRENCY_LOGO.into())
+                } else {
+                    None
+                };
+                RpcAsset {
+                    asset_id: encode_hex(id.as_bytes()),
+                    decimals: meta.decimals,
+                    symbol,
+                    logo,
+                }
             })
             .collect())
     }
@@ -3590,6 +3978,25 @@ impl NodeRpc {
 fn asset_symbol(raw: &[u8; 8]) -> String {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(8);
     String::from_utf8_lossy(&raw[..end]).into_owned()
+}
+
+fn pay_reference_used(
+    db: &RscDatabase,
+    reference: &[u8; 32],
+) -> Result<bool, MempoolValidationError> {
+    let mut slot = b"pay-ref:".to_vec();
+    slot.extend_from_slice(reference);
+    db.get(ColumnFamily::Default, &slot)
+        .map(|value| value.is_some())
+        .map_err(|_| MempoolValidationError::ValidationUnavailable)
+}
+
+fn pay_reference_ok(reference: &str) -> bool {
+    let len = reference.len();
+    (1..=128).contains(&len)
+        && reference
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 fn parse_account_id(hex: &str) -> Result<AccountId, ServiceError> {
@@ -3977,6 +4384,10 @@ impl NodeService for NodeRpc {
             sync_status: "synced".into(),
             latest_height: block.header.height.0,
             latest_block_hash: hash_hex(&hash),
+            currency_name: rsc_rpc::NATIVE_CURRENCY_NAME.into(),
+            currency_symbol: rsc_rpc::NATIVE_CURRENCY_SYMBOL.into(),
+            currency_decimals: rsc_rpc::NATIVE_CURRENCY_DECIMALS,
+            currency_logo: rsc_rpc::NATIVE_CURRENCY_LOGO.into(),
         })
     }
 
@@ -4019,25 +4430,18 @@ impl NodeService for NodeRpc {
         })
     }
 
-    fn create_wallet(&self) -> ServiceFut<'_, rsc_rpc::RpcWallet> {
-        let wallet = match rsc_wallet::Wallet::generate() {
-            Ok(wallet) => wallet,
-            Err(_) => return failed(ServiceError::Internal),
-        };
-        let opening = match creation_transaction(&wallet) {
+    fn create_wallet(
+        &self,
+        public_key: &str,
+        signed_transaction: &str,
+    ) -> ServiceFut<'_, RpcWalletCreated> {
+        let opening = match opening_from_client(public_key, signed_transaction) {
             Ok(opening) => opening,
-            Err(_) => return failed(ServiceError::Internal),
+            Err(err) => return failed(err),
         };
-        let response = rsc_rpc::RpcWallet {
-            address: wallet.address().to_string(),
-            account_id: wallet.account_id_hex(),
-            public_key: wallet.public_key_hex(),
-            signing_key: wallet.signing_key_hex(),
-            seed_phrase: wallet.seed_phrase().to_string(),
-        };
-        match self.wallets.lock() {
-            Ok(mut queue) => queue.push_back(opening),
-            Err(_) => return failed(ServiceError::Internal),
+        let response = created_wallet(&opening);
+        if let Err(err) = queue_opening(&self.wallets, opening) {
+            return failed(err);
         }
         ready(response)
     }
@@ -4154,47 +4558,59 @@ impl NodeService for NodeRpc {
         &self,
         name: &str,
         password: &str,
-    ) -> ServiceFut<'_, rsc_rpc::RpcWallet> {
-        let (key, display) = match names::normalize(name) {
+        public_key: &str,
+        signed_transaction: &str,
+        name_claim: &str,
+    ) -> ServiceFut<'_, RpcWalletCreated> {
+        let (_, display) = match names::normalize(name) {
             Ok(pair) => pair,
             Err(()) => return failed(ServiceError::InvalidState),
         };
-        let (password_salt, password_hash) = match names::seal_password(password) {
-            Ok(sealed) => sealed,
+        let opening = match opening_from_client(public_key, signed_transaction) {
+            Ok(opening) => opening,
+            Err(err) => return failed(err),
+        };
+        let wire = match decode_hex(name_claim) {
+            Ok(wire) => wire,
+            Err(_) => return failed(ServiceError::InvalidState),
+        };
+        let claim = match names::read_signed_claim(&wire) {
+            Ok(claim) => claim,
             Err(()) => return failed(ServiceError::InvalidState),
         };
+        let created = created_wallet(&opening);
+        if claim.name != display
+            || claim.public_key != created.public_key
+            || claim.account_id != created.account_id
+            || claim.address != created.address
+        {
+            return failed(ServiceError::InvalidState);
+        }
         if self.names.lookup(&display).is_ok() {
             return failed(ServiceError::NameTaken);
         }
-        let wallet = match rsc_wallet::Wallet::generate() {
-            Ok(wallet) => wallet,
-            Err(_) => return failed(ServiceError::Internal),
-        };
-        let opening = match creation_transaction(&wallet) {
-            Ok(opening) => opening,
-            Err(_) => return failed(ServiceError::Internal),
+        let (password_salt, password_hash) = match names::seal_password(password) {
+            Ok(sealed) => sealed,
+            Err(err) => return failed(password_error(err)),
         };
         let record = names::NameRecord {
-            name: display.clone(),
-            address: wallet.address().to_string(),
-            account_id: wallet.account_id_hex(),
-            public_key: wallet.public_key_hex(),
+            name: display,
+            address: created.address.clone(),
+            account_id: created.account_id.clone(),
+            public_key: created.public_key.clone(),
             password_salt,
             password_hash,
         };
         if self.names.insert(record).is_err() {
             return failed(ServiceError::NameTaken);
         }
-        if self.names.queue_claim(&wallet, &display).is_err() {
+        if self.names.queue_wire(wire).is_err() {
             return failed(ServiceError::NameTaken);
         }
-        let response = wallet_response(&wallet);
-        match self.wallets.lock() {
-            Ok(mut queue) => queue.push_back(opening),
-            Err(_) => return failed(ServiceError::Internal),
+        if let Err(err) = queue_opening(&self.wallets, opening) {
+            return failed(err);
         }
-        let _ = key;
-        ready(response)
+        ready(created)
     }
 
     fn open_named_wallet(
@@ -4207,8 +4623,14 @@ impl NodeService for NodeRpc {
             Ok(record) => record,
             Err(()) => return failed(ServiceError::NotFound),
         };
-        let password_ok =
-            record.password_hash.is_empty() || names::password_matches(&record, password);
+        let password_ok = if record.password_hash.is_empty() {
+            true
+        } else {
+            match names::password_matches(&record, password) {
+                Ok(ok) => ok,
+                Err(err) => return failed(password_error(err)),
+            }
+        };
         if !password_ok {
             return failed(ServiceError::InvalidState);
         }
@@ -4218,6 +4640,13 @@ impl NodeService for NodeRpc {
         };
         if wallet.account_id_hex() != record.account_id || wallet.address() != record.address {
             return failed(ServiceError::InvalidState);
+        }
+        if names::needs_rehash(&record) {
+            if let Ok((salt, hash)) = names::seal_password(password) {
+                let _ = self
+                    .names
+                    .replace_password(name, &record.account_id, salt, hash);
+            }
         }
         ready(wallet_response(&wallet))
     }
@@ -4241,7 +4670,7 @@ impl NodeService for NodeRpc {
         }
         let (password_salt, password_hash) = match names::seal_password(password) {
             Ok(sealed) => sealed,
-            Err(()) => return failed(ServiceError::InvalidState),
+            Err(err) => return failed(password_error(err)),
         };
         if self
             .names
@@ -4253,131 +4682,44 @@ impl NodeService for NodeRpc {
         ready(wallet_response(&wallet))
     }
 
-    fn claim_pay_deposit(
+    fn issue_pay_asset(
         &self,
         account: &str,
+        asset: &str,
+        amount: &str,
+        reference: &str,
         public_key: &str,
         signature: &str,
-        base_address: &str,
-        access_token: &str,
     ) -> ServiceFut<'_, &'static str> {
-        let account_id = match parse_account_id(account) {
-            Ok(account_id) => account_id,
-            Err(err) => return failed(err),
-        };
-        let key_bytes = match decode_hex(public_key) {
-            Ok(bytes) => bytes,
-            Err(_) => return failed(ServiceError::InvalidState),
-        };
-        let public_key = match rsc_crypto::PublicKey::from_bytes(&key_bytes) {
-            Ok(key) => key,
-            Err(_) => return failed(ServiceError::InvalidState),
-        };
-        if account_id_from_public(&public_key) != account_id.0 {
-            return failed(ServiceError::InvalidState);
-        }
-        let signature_bytes = match decode_hex(signature) {
-            Ok(bytes) => bytes,
-            Err(_) => return failed(ServiceError::InvalidState),
-        };
-        let signature = match rsc_crypto::Signature::from_bytes(&signature_bytes) {
-            Ok(signature) => signature,
-            Err(_) => return failed(ServiceError::InvalidState),
-        };
-        let base_address = match parse_base_address(base_address) {
-            Ok(address) => address,
-            Err(err) => return failed(err),
-        };
-        let message = format!(
-            "RSC/PAY-DEPOSIT/V1\n{}\n{}",
-            hex_lower(&account_id.0),
-            base_address
-        );
-        if rsc_crypto::verify(
-            &public_key,
-            rsc_crypto::CryptoDomain::AccountIdentity,
-            message.as_bytes(),
-            &signature,
-        )
-        .is_err()
-        {
-            return failed(ServiceError::InvalidState);
-        }
-        let access_token = match pay_access_token(access_token) {
-            Ok(token) => token.to_owned(),
-            Err(err) => return failed(err),
-        };
-        let chain = Arc::clone(&self.chain);
-        let book_path = self.operator_path.with_file_name("pay-usdt.json");
-        let account_hex = hex_lower(&account_id.0);
-        Box::pin(async move {
-            let seen = pay_usdt_balance(&access_token, &account_hex)
-                .await
-                .map_err(|()| ServiceError::Unavailable)?;
-            let book_key = format!("pay:{account_hex}");
-            let chain_lock = chain.lock().map_err(|_| ServiceError::Internal)?;
-            let mut book = read_pay_book(&book_path).map_err(|()| ServiceError::Internal)?;
-            let prior = book
-                .links
-                .get(&book_key)
-                .and_then(|link| link.amount.parse::<u128>().ok())
-                .unwrap_or(0);
-            if prior > PAY_USDT_CEILING_MAX {
-                return Err(ServiceError::InvalidState);
-            }
-            let room = PAY_USDT_CEILING_MAX - prior;
-            let amount = seen.min(room);
-            if amount == 0 {
-                return Ok("already");
-            }
-            let claimable = prior + amount;
-            drop(chain_lock);
-            let move_key = pay_move_key(&account_hex);
-            pay_spend_usdt(&access_token, &account_hex, amount, &move_key)
-                .await
-                .map_err(|()| ServiceError::Unavailable)?;
-            let credited = {
-                let chain_lock = chain.lock().map_err(|_| ServiceError::Internal)?;
-                let db = chain_lock.store.database();
-                let state = State::open(Arc::clone(&db)).map_err(|_| ServiceError::Internal)?;
-                let runtime = AmmRuntime::new(db, state);
-                let mut book = read_pay_book(&book_path).map_err(|()| ServiceError::Internal)?;
-                let current = book
-                    .links
-                    .get(&book_key)
-                    .and_then(|link| link.amount.parse::<u128>().ok())
-                    .unwrap_or(0);
-                if current != prior {
-                    Err(ServiceError::Unavailable)
-                } else {
-                    book.links.insert(
-                        book_key.clone(),
-                        PayLink {
-                            account: account_hex.clone(),
-                            amount: claimable.to_string(),
-                        },
-                    );
-                    write_pay_book(&book_path, &book).map_err(|_| ServiceError::Internal)?;
-                    let usdt = rsc_amm::AssetId(rsc_genesis::usdt_asset_id());
-                    if let Err(err) = runtime.credit_asset(account_id, usdt, rsc_core::Amount(amount)) {
-                        if prior == 0 {
-                            book.links.remove(&book_key);
-                        } else if let Some(link) = book.links.get_mut(&book_key) {
-                            link.amount = prior.to_string();
-                        }
-                        let _ = write_pay_book(&book_path, &book);
-                        Err(map_native_amm_err(err))
-                    } else {
-                        Ok("credited")
-                    }
-                }
-            };
-            if let Err(err) = credited {
-                let _ = pay_restore_usdt(&access_token, &account_hex, amount, &move_key).await;
-                return Err(err);
-            }
-            Ok("credited")
-        })
+        let _ = (account, asset, amount, reference, public_key, signature);
+        // La emisión entra en un bloque firmada por el operador. No se acredita fuera de la cadena.
+        failed(ServiceError::Unavailable)
+    }
+
+    fn redeem_pay_asset(
+        &self,
+        account: &str,
+        asset: &str,
+        amount: &str,
+        reference: &str,
+        public_key: &str,
+        signature: &str,
+    ) -> ServiceFut<'_, &'static str> {
+        let _ = (account, asset, amount, reference, public_key, signature);
+        // El retiro entra en un bloque firmado por la cuenta. No se debita fuera de la cadena.
+        failed(ServiceError::Unavailable)
+    }
+
+    fn claim_pay_deposit(
+        &self,
+        _account: &str,
+        _public_key: &str,
+        _signature: &str,
+        _base_address: &str,
+        _access_token: &str,
+    ) -> ServiceFut<'_, &'static str> {
+        // El saldo ya no se lee de un servicio externo. La emisión la firma el operador.
+        failed(ServiceError::Unavailable)
     }
 
     fn lookup_name(&self, name: &str) -> ServiceFut<'_, rsc_rpc::RpcNameRecord> {
@@ -4452,6 +4794,18 @@ impl ChainService for NodeRpc {
     fn transaction(&self, tx_hash: &str) -> ServiceFut<'_, RpcTransaction> {
         match self.find_transaction(tx_hash) {
             Ok(tx) => ready(tx),
+            Err(err) => failed(err),
+        }
+    }
+
+    fn account_transactions(
+        &self,
+        account: &str,
+        limit: usize,
+        before: Option<u64>,
+    ) -> ServiceFut<'_, serde_json::Value> {
+        match self.account_history(account, limit, before) {
+            Ok(page) => ready(page),
             Err(err) => failed(err),
         }
     }
@@ -4614,7 +4968,26 @@ impl SocialService for NodeRpc {
         }
     }
 
+    fn social_put_media_bytes(&self, bytes: Vec<u8>) -> ServiceFut<'_, serde_json::Value> {
+        match self.social.put_large_media(&bytes) {
+            Ok(hash) => ready(serde_json::json!({ "hash": hash, "url": format!("/media/{hash}") })),
+            Err(err) => failed(map_social(err)),
+        }
+    }
+
     fn social_get_media(&self, hash: &str) -> ServiceFut<'_, serde_json::Value> {
+        if let Ok((size, head)) = self.social.media_head(hash) {
+            if size > social::MAX_MEDIA as u64 {
+                let video = (head.len() >= 8 && &head[4..8] == b"ftyp")
+                    || head.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
+                return ready(serde_json::json!({
+                    "hash": hash,
+                    "size": size,
+                    "kind": if video { "video" } else { "image" },
+                    "url": format!("/media/{hash}")
+                }));
+            }
+        }
         match self.social.get_media(hash) {
             Ok(bytes) => ready(serde_json::json!({
                 "hash": hash,
@@ -4806,6 +5179,25 @@ impl NodeRpc {
             .map_err(|_| ServiceError::Internal)?
             .ok_or(ServiceError::NotFound)?;
         Ok((account.native_balance(), account.nonce()))
+    }
+
+    fn account_history(
+        &self,
+        account: &str,
+        limit: usize,
+        before: Option<u64>,
+    ) -> Result<serde_json::Value, ServiceError> {
+        let bytes = decode_hex(account).map_err(|_| ServiceError::InvalidState)?;
+        let raw = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| ServiceError::InvalidState)?;
+        {
+            let chain = self.lock_chain()?;
+            self.account_txs
+                .catch_up(&chain.store)
+                .map_err(|_| ServiceError::Internal)?;
+        }
+        self.account_txs
+            .page(&raw, limit, before)
+            .map_err(|_| ServiceError::Internal)
     }
 
     fn find_transaction(&self, tx_hash: &str) -> Result<RpcTransaction, ServiceError> {
@@ -5383,7 +5775,7 @@ mod tests {
     use rsc_consensus::ConsensusPhase;
     use rsc_core::{AccountId, BlockHeight, Hash};
     use rsc_execution::EXECUTION_ENVIRONMENT_ID;
-    use rsc_ledger::transaction::TRANSACTION_VERSION_V1;
+    use rsc_ledger::transaction::TRANSACTION_VERSION_V2;
     use rsc_ledger::{Ledger, Transaction, TransactionPayload};
     use rsc_mempool::{MempoolStatus, TransactionQueueState};
     use rsc_state::State;
@@ -5407,7 +5799,10 @@ mod tests {
         assert_eq!(config.data_dir, "/tmp/rsc");
         assert_eq!(config.network_id, "devnet");
         assert_eq!(config.chain_id, 3);
-        assert_eq!(config.rpc_bind, "127.0.0.1:8545".parse().unwrap());
+        assert_eq!(
+            config.rpc_bind,
+            "127.0.0.1:8545".parse::<std::net::SocketAddr>().unwrap()
+        );
         assert!(config.rpc_cors.is_empty());
     }
 
@@ -5434,7 +5829,10 @@ mod tests {
             "http://localhost:3000",
         ]);
         let config = parse_args_with_rpc_env(args(&with_flag), Some("127.0.0.1:9999")).unwrap();
-        assert_eq!(config.rpc_bind, "0.0.0.0:8545".parse().unwrap());
+        assert_eq!(
+            config.rpc_bind,
+            "0.0.0.0:8545".parse::<std::net::SocketAddr>().unwrap()
+        );
         assert_eq!(
             config.rpc_cors,
             vec![
@@ -5445,10 +5843,16 @@ mod tests {
 
         let from_env =
             parse_args_with_rpc_env(args(&base_flags()), Some("192.168.1.12:8545")).unwrap();
-        assert_eq!(from_env.rpc_bind, "192.168.1.12:8545".parse().unwrap());
+        assert_eq!(
+            from_env.rpc_bind,
+            "192.168.1.12:8545".parse::<std::net::SocketAddr>().unwrap()
+        );
 
         let missing = parse_args_with_rpc_env(args(&base_flags()), None).unwrap();
-        assert_eq!(missing.rpc_bind, "127.0.0.1:8545".parse().unwrap());
+        assert_eq!(
+            missing.rpc_bind,
+            "127.0.0.1:8545".parse::<std::net::SocketAddr>().unwrap()
+        );
 
         let err = parse_args_with_rpc_env(
             args(&[
@@ -5470,7 +5874,10 @@ mod tests {
         assert_eq!(err, "rpc-bind inválido");
 
         let wildcard: std::net::SocketAddr = "0.0.0.0:8545".parse().unwrap();
-        assert_eq!(rpc_probe_addr(wildcard), "127.0.0.1:8545".parse().unwrap());
+        assert_eq!(
+            rpc_probe_addr(wildcard),
+            "127.0.0.1:8545".parse::<std::net::SocketAddr>().unwrap()
+        );
         let specific: std::net::SocketAddr = "192.168.1.12:8545".parse().unwrap();
         assert_eq!(rpc_probe_addr(specific), specific);
     }
@@ -5944,7 +6351,13 @@ mod tests {
         let out_sk = rsc_crypto::PrivateKey::from_bytes(&[0x22; 32]).unwrap();
 
         let outsider_tx = rsc_amm::native::sign_amm_tx(out_id, 0, &create, &out_sk).unwrap();
-        let bad = pool.insert(outsider_tx.canonical_bytes()).unwrap();
+        let bad = pool
+            .insert(
+                outsider_tx
+                    .canonical_bytes_with_key(&out_sk.public_key())
+                    .unwrap(),
+            )
+            .unwrap();
         let err = super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap_err();
         assert!(
             err.contains("permissionless") || err.contains("disabled"),
@@ -5955,7 +6368,12 @@ mod tests {
         pool.remove(&bad);
 
         let gov_tx = rsc_amm::native::sign_amm_tx(gov_id, 0, &create, &gov_sk).unwrap();
-        pool.insert(gov_tx.canonical_bytes()).unwrap();
+        pool.insert(
+            gov_tx
+                .canonical_bytes_with_key(&gov_sk.public_key())
+                .unwrap(),
+        )
+        .unwrap();
         super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
         let pool_id =
             rsc_amm::PoolIdentity::new(rsc_amm::AssetId(asset_a), rsc_amm::AssetId(asset_b), fee)
@@ -6014,7 +6432,8 @@ mod tests {
         pool.insert(
             rsc_amm::native::sign_amm_tx(gov_id, 0, &create, &gov_sk)
                 .unwrap()
-                .canonical_bytes(),
+                .canonical_bytes_with_key(&gov_sk.public_key())
+                .unwrap(),
         )
         .unwrap();
         super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
@@ -6091,7 +6510,8 @@ mod tests {
         pool.insert(
             rsc_amm::native::sign_amm_tx(gov_id, 1, &add, &gov_sk)
                 .unwrap()
-                .canonical_bytes(),
+                .canonical_bytes_with_key(&gov_sk.public_key())
+                .unwrap(),
         )
         .unwrap();
         super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
@@ -6100,7 +6520,8 @@ mod tests {
         pool.insert(
             rsc_amm::native::sign_amm_tx(gov_id, 2, &activate, &gov_sk)
                 .unwrap()
-                .canonical_bytes(),
+                .canonical_bytes_with_key(&gov_sk.public_key())
+                .unwrap(),
         )
         .unwrap();
         super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
@@ -6201,7 +6622,8 @@ mod tests {
         pool.insert(
             rsc_amm::native::sign_amm_tx(gov_id, 3, &pause, &gov_sk)
                 .unwrap()
-                .canonical_bytes(),
+                .canonical_bytes_with_key(&gov_sk.public_key())
+                .unwrap(),
         )
         .unwrap();
         super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
@@ -6353,7 +6775,7 @@ mod tests {
     fn transfer(nonce: u64, amount: u128) -> Transaction {
         let key = rsc_crypto::PrivateKey::from_bytes(&[0x21; 32]).unwrap();
         let mut transaction = Transaction {
-            version: TRANSACTION_VERSION_V1,
+            version: TRANSACTION_VERSION_V2,
             sender: AccountId([0x11; 32]),
             nonce,
             payload: TransactionPayload::Transfer {
@@ -6369,7 +6791,7 @@ mod tests {
     fn signed_genesis_transfer(nonce: u64, amount: u128) -> Transaction {
         let key = rsc_crypto::PrivateKey::from_bytes(&[0x11; 32]).unwrap();
         let mut transaction = Transaction {
-            version: TRANSACTION_VERSION_V1,
+            version: TRANSACTION_VERSION_V2,
             sender: derived_account(),
             nonce,
             payload: TransactionPayload::Transfer {
@@ -6382,10 +6804,18 @@ mod tests {
         transaction
     }
 
+    /// Cable v2 (`cuerpo || clave || firma`) de una transacción ya firmada.
+    fn v2_wire(transaction: &Transaction, key_byte: u8) -> Vec<u8> {
+        let key = rsc_crypto::PrivateKey::from_bytes(&[key_byte; 32]).unwrap();
+        transaction
+            .canonical_bytes_with_key(&key.public_key())
+            .unwrap()
+    }
+
     fn signed_to(recipient: AccountId, nonce: u64, amount: u128) -> Transaction {
         let key = rsc_crypto::PrivateKey::from_bytes(&[0x11; 32]).unwrap();
         let mut transaction = Transaction {
-            version: TRANSACTION_VERSION_V1,
+            version: TRANSACTION_VERSION_V2,
             sender: derived_account(),
             nonce,
             payload: TransactionPayload::Transfer { recipient, amount },
@@ -6456,9 +6886,9 @@ mod tests {
         let child = append_block(
             &store,
             &genesis,
-            vec![first.canonical_bytes(), second.canonical_bytes()],
+            vec![v2_wire(&first, 0x21), v2_wire(&second, 0x21)],
         );
-        let later = append_block(&store, &child, vec![transfer(2, 30).canonical_bytes()]);
+        let later = append_block(&store, &child, vec![v2_wire(&transfer(2, 30), 0x21)]);
         let tip = store.get_canonical_tip().unwrap();
         let ledger = super::rebuild_ledger(&store).unwrap();
         assert_eq!(ledger.len(), 3);
@@ -6490,7 +6920,7 @@ mod tests {
         append_block(
             &store,
             &genesis,
-            vec![second.canonical_bytes(), first.canonical_bytes()],
+            vec![v2_wire(&second, 0x21), v2_wire(&first, 0x21)],
         );
         let ledger = super::rebuild_ledger(&store).unwrap();
         assert_eq!(ledger.get(0).unwrap().transaction_id, second.id());
@@ -6506,8 +6936,8 @@ mod tests {
         let (_dir, _state, store) = opened();
         let tx = transfer(0, 10);
         let genesis = tip_block(&store);
-        let child = append_block(&store, &genesis, vec![tx.canonical_bytes()]);
-        append_block(&store, &child, vec![tx.canonical_bytes()]);
+        let child = append_block(&store, &genesis, vec![v2_wire(&tx, 0x21)]);
+        append_block(&store, &child, vec![v2_wire(&tx, 0x21)]);
         let tip = store.get_canonical_tip().unwrap();
         let err = super::rebuild_ledger(&store).unwrap_err();
         assert_eq!(err, "duplicate transaction");
@@ -6793,7 +7223,7 @@ mod tests {
         let key = rsc_crypto::PrivateKey::from_bytes(&[0x11; 32]).unwrap();
         let signed = signed_genesis_transfer(0, 7);
         signed.validate(&key.public_key()).unwrap();
-        let hash = pool.insert(signed.canonical_bytes()).unwrap();
+        let hash = pool.insert(v2_wire(&signed, 0x11)).unwrap();
         assert_eq!(pool.queue_state(&hash), Some(TransactionQueueState::Ready));
         assert_eq!(pool.info().ready_count, 1);
         assert_eq!(pool.status(), MempoolStatus::NonEmpty);
@@ -6802,13 +7232,13 @@ mod tests {
             "transaction is invalid"
         );
         assert_eq!(
-            pool.insert(signed_genesis_transfer(0, 0).canonical_bytes())
+            pool.insert(v2_wire(&signed_genesis_transfer(0, 0), 0x11))
                 .unwrap_err()
                 .to_string(),
             "transaction validation failed"
         );
         assert_eq!(
-            pool.insert(transfer(0, 1).canonical_bytes())
+            pool.insert(v2_wire(&transfer(0, 1), 0x21))
                 .unwrap_err()
                 .to_string(),
             "transaction validation failed"
@@ -6838,7 +7268,7 @@ mod tests {
         let (pool, execution, mut consensus) = super::open_services(&store).unwrap();
         reach_new_view(&state, &store, &mut consensus);
         let signed = signed_genesis_transfer(0, 7);
-        let hash = pool.insert(signed.canonical_bytes()).unwrap();
+        let hash = pool.insert(v2_wire(&signed, 0x11)).unwrap();
         let err = super::prepare_ready(&state, &pool).unwrap_err();
         assert_eq!(err, "account not found");
         assert_eq!(pool.queue_state(&hash), Some(TransactionQueueState::Ready));
@@ -6866,7 +7296,7 @@ mod tests {
         reach_new_view(&state, &store, &mut consensus);
         let too_much = signed_to(peer, 0, 501);
         assert_eq!(
-            pool.insert(too_much.canonical_bytes()),
+            pool.insert(v2_wire(&too_much, 0x11)),
             Err(rsc_mempool::MempoolError::ValidationFailed)
         );
         assert_eq!(pool.len(), 0);
@@ -6876,7 +7306,7 @@ mod tests {
         let key = rsc_crypto::PrivateKey::from_bytes(&[0x11; 32]).unwrap();
         let signed = signed_to(peer, 0, 7);
         signed.validate(&key.public_key()).unwrap();
-        let hash = pool.insert(signed.canonical_bytes()).unwrap();
+        let hash = pool.insert(v2_wire(&signed, 0x11)).unwrap();
         assert_eq!(pool.queue_state(&hash), Some(TransactionQueueState::Ready));
         super::prepare_ready(&state, &pool).unwrap();
         let sender = state
@@ -6922,7 +7352,7 @@ mod tests {
         let (pool, _execution, mut consensus) = super::open_services(&store).unwrap();
         reach_new_view(&state, &store, &mut consensus);
         let hash = pool
-            .insert(signed_genesis_transfer(0, 7).canonical_bytes())
+            .insert(v2_wire(&signed_genesis_transfer(0, 7), 0x11))
             .unwrap();
         assert_eq!(
             super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap_err(),
@@ -6950,7 +7380,7 @@ mod tests {
         let key = rsc_crypto::PrivateKey::from_bytes(&[0x11; 32]).unwrap();
         let signed = signed_to(peer, 0, 7);
         signed.validate(&key.public_key()).unwrap();
-        pool.insert(signed.canonical_bytes()).unwrap();
+        pool.insert(v2_wire(&signed, 0x11)).unwrap();
         super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
         let tip = store.get_canonical_tip().unwrap().unwrap();
         let block = store.get_block(&tip).unwrap().unwrap();
@@ -7029,7 +7459,7 @@ mod tests {
         let version = state.version().unwrap();
         let ledger = super::rebuild_ledger(&store).unwrap();
         let signed = signed_to(peer, 0, 7);
-        pool.insert(signed.canonical_bytes()).unwrap();
+        pool.insert(v2_wire(&signed, 0x11)).unwrap();
         super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
         let tip = store.get_canonical_tip().unwrap().unwrap();
         let committed_root = state.state_root().unwrap();
@@ -7082,7 +7512,7 @@ mod tests {
         reach_new_view(&state, &store, &mut consensus);
         let signed = signed_to(peer, 0, 7);
         let transaction_id = signed.id();
-        pool.insert(signed.canonical_bytes()).unwrap();
+        pool.insert(v2_wire(&signed, 0x11)).unwrap();
         super::commit_ready(&state, &store, &pool, AccountId::ZERO).unwrap();
         super::align_engine(&state, &store, &mut consensus).unwrap();
         let tip = store.get_canonical_tip().unwrap().unwrap();
@@ -7235,7 +7665,7 @@ mod tests {
         let key = rsc_crypto::PrivateKey::from_bytes(&[0x11; 32]).unwrap();
         let signed = signed_to(peer, 0, 7);
         signed.validate(&key.public_key()).unwrap();
-        let tx_hex = rsc_rpc::encode_hex(&signed.canonical_bytes());
+        let tx_hex = rsc_rpc::encode_hex(&v2_wire(&signed, 0x11));
         let tx_id = rsc_rpc::encode_hex(signed.id().0.as_bytes());
         let rpc_state = State::open(store.database()).unwrap();
         let rpc_store = RocksDbChainStore::from_shared(store.database());
@@ -7524,6 +7954,9 @@ mod tests {
             AccountId,
         ),
     ) {
+        // `align_engine` solo finaliza el bloque a la altura del motor; el
+        // motor abierto en génesis no ve el bloque que dejó `commit_held`.
+        node.4 = super::open_services(&node.2).unwrap().2;
         super::align_engine(&node.1, &node.2, &mut node.4).unwrap();
     }
 
@@ -7602,7 +8035,7 @@ mod tests {
         }
         let peer = nodes[0].5;
         let signed = signed_to(peer, 0, 7);
-        let tx_hex = rsc_rpc::encode_hex(&signed.canonical_bytes());
+        let tx_hex = rsc_rpc::encode_hex(&v2_wire(&signed, 0x11));
         let tx_id = rsc_rpc::encode_hex(signed.id().0.as_bytes());
         for port in ports {
             let addr = format!("127.0.0.1:{port}");
@@ -7620,6 +8053,16 @@ mod tests {
             assert!(seen.get("result").is_none());
             assert_eq!(seen["error"]["code"], -32000);
         }
+        let history = |addr: &str, who: &str| {
+            post_rpc(
+                addr,
+                "rsc_getAccountTransactions",
+                &format!(r#"{{"account":"{who}"}}"#),
+            )["result"]
+                .clone()
+        };
+        let peer_hex = rsc_rpc::encode_hex(&peer.0);
+        assert_eq!(history("127.0.0.1:18771", &account)["transactions"], serde_json::json!([]));
         commit_held(&nodes[0]);
         let included = post_rpc(
             "127.0.0.1:18771",
@@ -7627,6 +8070,20 @@ mod tests {
             &format!(r#"{{"transaction_hash":"{tx_id}"}}"#),
         );
         assert_eq!(included["result"]["status"], "included");
+        let sent = history("127.0.0.1:18771", &account);
+        assert_eq!(sent["next"], serde_json::Value::Null);
+        let sent = &sent["transactions"][0];
+        assert_eq!(sent["hash"], tx_id);
+        assert_eq!(sent["direction"], "out");
+        assert_eq!(sent["kind"], "transfer");
+        assert_eq!(sent["to"], peer_hex);
+        assert_eq!(sent["amount"], "7");
+        assert_eq!(sent["block_height"], included["result"]["block_height"]);
+        let received = &history("127.0.0.1:18771", &peer_hex)["transactions"];
+        assert_eq!(received[0]["hash"], tx_id);
+        assert_eq!(received[0]["direction"], "in");
+        assert_eq!(received[0]["from"], account);
+        assert_eq!(history("127.0.0.1:18772", &peer_hex)["transactions"], serde_json::json!([]));
         let other = post_rpc(
             "127.0.0.1:18772",
             "rsc_getTransaction",
@@ -7646,7 +8103,9 @@ mod tests {
             .get("result")
             .is_none());
         align_held(&mut nodes[0]);
-        let proof = post_rpc("127.0.0.1:18771", "rsc_getFinality", "{}")["result"].clone();
+        let finality = post_rpc("127.0.0.1:18771", "rsc_getFinality", "{}");
+        let proof = finality["result"].clone();
+        assert!(proof.is_object(), "{finality}");
         assert!(!proof["prepare"].as_str().unwrap().is_empty());
         assert!(!proof["precommit"].as_str().unwrap().is_empty());
         assert!(!proof["commit"].as_str().unwrap().is_empty());
@@ -7869,7 +8328,7 @@ mod tests {
         let (pool, _execution, mut consensus) = super::open_services(&store).unwrap();
         super::resume(&state, &store, &pool, &mut consensus).unwrap();
         let signed = signed_to(peer, 0, 7);
-        pool.insert(signed.canonical_bytes()).unwrap();
+        pool.insert(v2_wire(&signed, 0x11)).unwrap();
         let height =
             super::produce_block(&state, &store, &pool, &mut consensus, &no_wallets()).unwrap();
         assert_eq!(height, 1);
@@ -7941,10 +8400,15 @@ mod tests {
             None,
             std::sync::Arc::new(super::social::SocialBook::memory()),
         );
+        let wallet = rsc_wallet::Wallet::generate().unwrap();
+        let opening = super::creation_transaction(&wallet).unwrap();
         let created = wait(rsc_rpc::methods::dispatch(
             &ctx,
             "rsc_createWallet",
-            Some(&serde_json::json!({})),
+            Some(&serde_json::json!({
+                "public_key": wallet.public_key_hex(),
+                "signed_transaction": rsc_rpc::encode_hex(&opening.raw),
+            })),
         ))
         .unwrap();
         let address = created["address"].as_str().unwrap();
@@ -7953,15 +8417,14 @@ mod tests {
         assert_ne!(address, "rsc000000000");
         assert_eq!(address, format!("rsc{account_id}"));
         assert_eq!(created["public_key"].as_str().unwrap().len(), 64);
-        assert_eq!(created["signing_key"].as_str().unwrap().len(), 64);
-        assert_eq!(
-            created["seed_phrase"]
-                .as_str()
-                .unwrap()
-                .split_whitespace()
-                .count(),
-            12
-        );
+        assert!(created.get("signing_key").is_none());
+        assert!(created.get("seed_phrase").is_none());
+        assert!(wait(rsc_rpc::methods::dispatch(
+            &ctx,
+            "rsc_createWallet",
+            Some(&serde_json::json!({})),
+        ))
+        .is_err());
         assert_eq!(wallets.lock().unwrap().len(), 1);
         {
             let mut body = chain.lock().unwrap();
@@ -7992,6 +8455,29 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(block.transactions.len(), 1);
+    }
+
+    #[test]
+    fn a_client_signed_opening_matches_the_rust_wallet() {
+        let phrase = "stadium also tuna stove mixture timber bachelor sudden cradle deer health retreat";
+        let wallet = rsc_wallet::Wallet::from_phrase(phrase).unwrap();
+        let opening = super::creation_transaction(&wallet).unwrap();
+        assert_eq!(
+            wallet.address(),
+            "rsc1199ca5c6dcd92d2ddba24447915e1aeade9c41758e8acbb46cf8ae00530f562"
+        );
+        assert_eq!(
+            wallet.public_key_hex(),
+            "f654d10c482f6ec8443af817ce3e7874a66857f812bd43d34c31c407ef998dde"
+        );
+        assert_eq!(
+            rsc_rpc::encode_hex(&opening.raw),
+            "000000011199ca5c6dcd92d2ddba24447915e1aeade9c41758e8acbb46cf8ae00530f562000000000000000001c0aed6ac734a5b1ec68b60056c5e03a751ce625ac7eea3eae93f8cfd77ee95ece30f329f2fcc13af053118a50d99578faff6a75dd53f5a90136f5f8257cb9c6c7f7f4415f27e57e52f4f4d6165c9c3ea327073937772544d78dbbc474d1eb504"
+        );
+        let claim = rsc_rpc::decode_hex("5253432f57414c4c45542d4e414d452f56310a4dcbd1750de08298b8da79bde69848f7171fbb298cc7f104df772b3e5979096baa19e1170bb992ac3f6c6941868d6507e4677c526535f582263b7d11841b1605f654d10c482f6ec8443af817ce3e7874a66857f812bd43d34c31c407ef998dde5253432f57414c4c45545f4e414d452f56310a727363313139396361356336646364393264326464626132343434373931356531616561646539633431373538653861636262343663663861653030353330663536320a416e6120436f737461").unwrap();
+        let view = super::names::read_signed_claim(&claim).unwrap();
+        assert_eq!(view.name, "Ana Costa");
+        assert_eq!(view.address, wallet.address());
     }
 
     #[test]
@@ -8317,20 +8803,34 @@ mod tests {
             voting_power: 1,
             eligible: true,
         };
+        // El estado solo mueve fondos entre cuentas que ya existen.
+        let recipient_key = rsc_crypto::PrivateKey::from_bytes(&[0x44; 32])
+            .unwrap()
+            .public_key()
+            .key_id();
+        let recipient = rsc_core::AccountId::from(rsc_state::derive_account_id(&recipient_key));
         let genesis = rsc_genesis::Genesis::new(
             rsc_genesis::GENESIS_VERSION_V1,
             rsc_core::ChainId(3),
             1_700_000_000,
             fixture_parameters(),
-            vec![rsc_genesis::GenesisAccount {
-                account_id: derived_account(),
-                owner_key_id: rsc_crypto::PrivateKey::from_bytes(&[0x11; 32])
-                    .unwrap()
-                    .public_key()
-                    .key_id(),
-                native_balance: 500,
-                allocation: rsc_genesis::GenesisAllocationCategory::Community,
-            }],
+            vec![
+                rsc_genesis::GenesisAccount {
+                    account_id: derived_account(),
+                    owner_key_id: rsc_crypto::PrivateKey::from_bytes(&[0x11; 32])
+                        .unwrap()
+                        .public_key()
+                        .key_id(),
+                    native_balance: 500,
+                    allocation: rsc_genesis::GenesisAllocationCategory::Community,
+                },
+                rsc_genesis::GenesisAccount {
+                    account_id: recipient,
+                    owner_key_id: recipient_key,
+                    native_balance: 1,
+                    allocation: rsc_genesis::GenesisAllocationCategory::Community,
+                },
+            ],
             vec![validator],
         );
         let file = dir.path().join("genesis.json");
@@ -8350,15 +8850,15 @@ mod tests {
                 .unwrap();
         let proposer = voter.proposer().unwrap();
         let parent = tip_block(&store);
-        let transfer = signed_to(AccountId([0x44; 32]), 0, 7);
-        let raw = transfer.canonical_bytes();
+        let transfer = signed_to(recipient, 0, 7);
+        let raw = v2_wire(&transfer, 0x11);
         let root = state.state_root().unwrap();
         let version = state.version().unwrap();
         let mut transition = rsc_state::StateTransition::new(root, version);
         super::push_transfer_operation(
             &mut transition,
             transfer.sender,
-            AccountId([0x44; 32]),
+            recipient,
             7,
             0,
             0,

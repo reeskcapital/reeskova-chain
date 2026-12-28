@@ -8,7 +8,10 @@ license = "MIT"
 publish = false
 
 [dependencies]
+bip32 = { version = "0.5", default-features = false, features = ["secp256k1", "alloc"] }
 getrandom = "0.2"
+k256 = { version = "0.13", features = ["ecdsa"] }
 rsc-crypto = { path = "../rsc-crypto" }
 sha2 = "0.10"
+sha3 = "0.10"
 zeroize = "1.8"

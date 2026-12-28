@@ -62,7 +62,14 @@ async function signedTransfer(seedHex, senderHex, recipientHex, nonce, amount) {
     Uint8Array.of(0x52, 0x53, 0x43, 0x01, 0x00, 0x01),
     unsigned,
   ]);
-  const key = await crypto.subtle.importKey("raw", seed, { name: "Ed25519" }, false, ["sign"]);
+  let key;
+  try {
+    const prefix = Uint8Array.of(0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20);
+    const wrapped = concat([prefix, seed]);
+    key = await crypto.subtle.importKey("pkcs8", wrapped, { name: "Ed25519" }, false, ["sign"]);
+  } catch (_) {
+    key = await crypto.subtle.importKey("raw", seed, { name: "Ed25519" }, false, ["sign"]);
+  }
   const signature = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key, payload));
   if (signature.length !== 64) throw new Error("firma inválida");
   const canonical = concat([unsigned, signature]);
@@ -75,6 +82,23 @@ function note(el, text, bad) {
   el.className = bad ? "error" : "note";
 }
 
+function showBalance(text, bad) {
+  balanceEl.className = bad ? "error" : "note balance-line";
+  balanceEl.textContent = "";
+  if (!bad) {
+    const img = document.createElement("img");
+    img.className = "coin coin-sm";
+    img.src = "rsk-logo.png";
+    img.alt = "RSK";
+    img.width = 28;
+    img.height = 28;
+    balanceEl.appendChild(img);
+  }
+  const span = document.createElement("span");
+  span.textContent = text;
+  balanceEl.appendChild(span);
+}
+
 async function showIdentity() {
   const info = await RscNet.call("rsc_getNodeInfo", {});
   document.getElementById("network").textContent =
@@ -83,14 +107,22 @@ async function showIdentity() {
 }
 
 document.getElementById("create").addEventListener("click", async () => {
+  let phrase = "";
   try {
-    const wallet = await RscNet.call("rsc_createWallet", {});
+    const wallet = await RscWalletLocal.create();
+    phrase = wallet.seed_phrase;
     accountEl.value = wallet.account_id || "";
     keyEl.value = wallet.signing_key || "";
-    note(stateEl, "Wallet creada. El alta se incluye cuando un bloque la confirme. Frase: " + (wallet.seed_phrase || ""));
+    note(stateEl, "Wallet creada en este navegador. Frase: " + phrase);
+    const opened = await RscNet.call("rsc_createWallet", {
+      public_key: wallet.public_key,
+      signed_transaction: wallet.signed_transaction,
+    });
+    accountEl.value = opened.account_id || wallet.account_id || "";
+    note(stateEl, "Wallet creada en este navegador. El alta se incluye cuando un bloque la confirme. Frase: " + phrase);
     await loadBalance();
   } catch (error) {
-    note(stateEl, error.message, true);
+    note(stateEl, phrase ? error.message + ". Frase: " + phrase : error.message, true);
   }
 });
 
@@ -99,9 +131,9 @@ async function loadBalance() {
   if (!account) return;
   try {
     const balance = await RscNet.call("rsc_getBalance", { account });
-    note(balanceEl, "Saldo de prueba: " + balance.balance + " unidades sin valor monetario");
+    showBalance("Saldo de prueba: " + balance.balance + " RSK, sin valor monetario");
   } catch (error) {
-    note(balanceEl, error.code === -32000 ? "La cuenta todavía no está en el estado." : error.message, true);
+    showBalance(error.code === -32000 ? "La cuenta todavía no está en el estado." : error.message, true);
   }
 }
 

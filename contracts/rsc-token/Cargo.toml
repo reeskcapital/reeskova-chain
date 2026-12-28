@@ -1,0 +1,16 @@
+[package]
+name = "rsc-token"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Token fungible (estilo CW20) para RSC Chain: plantilla de contrato inmutable"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cosmwasm-std = { version = "=3.0.8", default-features = false, features = ["std", "exports", "iterator", "cosmwasm_1_2"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+thiserror = "1.0"

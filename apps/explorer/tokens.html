@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tokens · RSC public testnet</title>
+  <link rel="icon" href="favicon.png" type="image/png">
+  <link rel="stylesheet" href="explorer.css?v=5">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <a class="mark" href="index.html"><img class="coin" src="rsk-logo.png" width="42" height="42" alt="Logo de RSK">Reeskova</a>
+      <p class="brand-note" id="network">public testnet · moneda RSK</p>
+      <p class="note" id="notice"></p>
+      <a href="index.html">Explorador</a> · <a href="wallet.html">Wallet de prueba</a>
+    </div>
+  </header>
+  <main>
+    <section class="panel">
+      <h2>Moneda de la cadena</h2>
+      <div class="currency">
+        <img class="coin" id="currency-logo" src="rsk-logo.png" width="72" height="72" alt="Logo de RSK">
+        <div>
+          <strong id="currency-name">Reeskova · RSK</strong>
+          <span id="currency-note">Moneda nativa de Reeskova Chain.</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Registro de activos</h2>
+      <p class="note" id="factory-note">Buscando la fábrica verificada…</p>
+      <table>
+        <thead><tr><th>#</th><th>Activo</th><th>Tipo</th><th>Contrato</th><th>Documento</th></tr></thead>
+        <tbody id="registry"></tbody>
+      </table>
+      <p><button id="more" type="button" hidden>Ver más</button></p>
+    </section>
+
+    <section class="panel">
+      <h2>Tu cuenta</h2>
+      <p class="note">La clave de firma no sale de este navegador: firma aquí y solo se envía la transacción firmada.</p>
+      <label>Cuenta (hex)<br><input id="account" spellcheck="false" autocomplete="off"></label>
+      <label>Clave de firma (hex)<br><input id="key" type="password" spellcheck="false" autocomplete="off"></label>
+      <p><button id="balances-load" type="button">Ver mis activos</button></p>
+      <table>
+        <thead><tr><th>Activo</th><th>Saldo</th><th>Estado</th></tr></thead>
+        <tbody id="balances"></tbody>
+      </table>
+    </section>
+
+    <section class="panel">
+      <h2>Transferir</h2>
+      <label>Activo<br><select id="send-token"></select></label>
+      <label>Destino (hex de 32 bytes o rsc…)<br><input id="send-to" spellcheck="false" autocomplete="off"></label>
+      <label id="send-amount-label">Cantidad (unidades mínimas)<br><input id="send-amount" inputmode="numeric"></label>
+      <p><button id="send" type="button">Firmar y enviar</button></p>
+      <p id="send-state" class="note">Ninguna transacción en curso.</p>
+    </section>
+
+    <section class="panel">
+      <h2>Tokenizar un activo</h2>
+      <label>Tipo<br>
+        <select id="new-kind">
+          <option value="fungible">Fungible (libre circulación)</option>
+          <option value="rwa">Regulado (solo inversores habilitados)</option>
+          <option value="nft">Colección de piezas únicas (NFT)</option>
+        </select>
+      </label>
+      <label>Nombre (3 a 50 caracteres)<br><input id="new-name" autocomplete="off"></label>
+      <label>Símbolo (3 a 12: letras, números, guion)<br><input id="new-symbol" autocomplete="off"></label>
+      <label class="fungible-only">Decimales (0 a 18)<br><input id="new-decimals" inputmode="numeric" value="0"></label>
+      <label class="fungible-only">Suministro inicial (unidades mínimas, para tu cuenta)<br><input id="new-supply" inputmode="numeric"></label>
+      <label>Descripción (opcional)<br><input id="new-description" autocomplete="off"></label>
+      <label>Documento que respalda el activo (opcional; se calcula su SHA-256 aquí, el archivo no se sube)<br><input id="new-document" type="file"></label>
+      <p id="new-hash" class="note">Sin documento.</p>
+      <p id="new-fee" class="note">Tarifa de creación: —</p>
+      <p><button id="create" type="button">Firmar y crear</button></p>
+      <p id="create-state" class="note">Ninguna transacción en curso.</p>
+    </section>
+  </main>
+  <footer class="foot"><span id="api-note"></span></footer>
+  <script src="net.js?v=4"></script>
+  <script src="tokens.js?v=2"></script>
+</body>
+</html>

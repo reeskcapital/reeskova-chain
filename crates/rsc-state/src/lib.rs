@@ -4,9 +4,12 @@
 //! nonces, balances y una raíz de estado. No ejecuta WASM, no habla con la
 //! red y no decide reglas económicas.
 //!
-//! La raíz es la raíz de un Sparse Merkle Tree de 256 bits indexado por
-//! [`AccountId`]. El mismo estado lógico produce el mismo [`StateRoot`] en
-//! cualquier nodo.
+//! La raíz es la raíz de un Sparse Merkle Tree de 256 bits. Las cuentas
+//! ocupan la hoja de su [`AccountId`]; cada registro de datos (código y
+//! storage de contratos) ocupa la hoja `SHA-256(dominio || espacio || clave)`.
+//! Los dominios de ruta y de hoja son distintos, así que un registro nunca se
+//! confunde con una cuenta. El mismo estado lógico produce el mismo
+//! [`StateRoot`] en cualquier nodo.
 
 #![forbid(unsafe_code)]
 
@@ -18,6 +21,12 @@ pub use state::{
     GenesisAccount, State, StateCommitment, StateOperation, StateRoot, StateSnapshot,
     StateTransition,
 };
+
+/// Longitud máxima de la clave de un registro de datos.
+pub const DATA_KEY_MAX_LEN: usize = 64 * 1024;
+
+/// Longitud máxima del valor de un registro de datos. Cabe un módulo WASM.
+pub const DATA_VALUE_MAX_LEN: usize = 4 * 1024 * 1024;
 
 use rsc_crypto::HashBuilder;
 
@@ -35,6 +44,15 @@ pub(crate) const SMT_NAMESPACE: &[u8] = b"RSC/STATE/SMT/NODE/V1/";
 
 /// Prefijo binario de los metadatos de estado.
 pub(crate) const META_NAMESPACE: &[u8] = b"RSC/STATE/META/V1/";
+
+/// Prefijo binario de los registros de datos: `prefijo || espacio || clave`.
+pub(crate) const DATA_NAMESPACE: &[u8] = b"RSC/STATE/DATA/V1/";
+
+/// Dominio de la ruta SMT de un registro de datos.
+pub(crate) const DATA_PATH_DOMAIN: &[u8] = b"RSC/STATE/SMT/DATA-PATH/V1";
+
+/// Dominio del hash de hoja de un registro de datos.
+pub(crate) const DATA_LEAF_DOMAIN: &[u8] = b"RSC/STATE/SMT/DATA-LEAF/V1";
 
 /// Dominio de derivación de [`AccountId`].
 pub(crate) const ACCOUNT_ID_DOMAIN: &[u8] = b"RSC/STATE/ACCOUNT-ID/V1";
@@ -130,6 +148,9 @@ pub enum StateError {
     /// El candado de commit quedó envenenado.
     #[error("concurrency error")]
     Concurrency,
+    /// Clave o valor de datos fuera de límites, o valor vacío.
+    #[error("invalid data record")]
+    InvalidData,
 }
 
 impl From<rsc_storage::StorageError> for StateError {

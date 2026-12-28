@@ -74,7 +74,10 @@ pub fn classify_method(method: &str) -> MethodClass {
         | "rsc_getSocialNotices"
         | "rsc_getSocialMailbox"
         | "rsc_getSocialMedia" => MethodClass::Read,
-        "rsc_getBlock" | "rsc_getBlockByHeight" | "rsc_getTransaction" => MethodClass::Archive,
+        "rsc_getBlock"
+        | "rsc_getBlockByHeight"
+        | "rsc_getTransaction"
+        | "rsc_getAccountTransactions" => MethodClass::Archive,
         "rsc_sendTransaction" | "rsc_putSocialMail" | "rsc_putSocialMedia" => MethodClass::Submit,
         _ => MethodClass::Local,
     }

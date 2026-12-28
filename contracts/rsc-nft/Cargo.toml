@@ -1,0 +1,19 @@
+[package]
+name = "rsc-nft"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Coleccion de piezas unicas (estilo CW721) para RSC Chain: contrato inmutable"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cosmwasm-std = { version = "=3.0.8", default-features = false, features = ["std", "exports", "iterator", "cosmwasm_1_2"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+thiserror = "1.0"
+
+[dev-dependencies]
+serde_json = "1.0"

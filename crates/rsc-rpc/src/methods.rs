@@ -19,15 +19,24 @@ use crate::{
 pub struct RpcCallMeta {
     /// Valor del header `x-admin-token` / `x-rsc-admin-token`, si existe.
     pub admin_token: Option<String>,
+    /// La petición vino por loopback y sin cabeceras de proxy. Por defecto `false`.
+    pub local: bool,
 }
 
-/// Despacha un método `rsc_*`. Un nombre desconocido es `-32601`.
+/// Métodos que deciden la wallet del operador. Solo responden a [`RpcCallMeta::local`].
+pub const LOCAL_ONLY_METHODS: &[&str] = &["rsc_createNodeLink", "rsc_linkNodeWallet"];
+
+/// Despacha un método `rsc_*` desde el mismo proceso. Un nombre desconocido es `-32601`.
 pub async fn dispatch(
     ctx: &RpcContext,
     method: &str,
     params: Option<&Value>,
 ) -> Result<Value, RpcError> {
-    dispatch_with_meta(ctx, method, params, &RpcCallMeta::default()).await
+    let meta = RpcCallMeta {
+        local: true,
+        ..RpcCallMeta::default()
+    };
+    dispatch_with_meta(ctx, method, params, &meta).await
 }
 
 /// Igual que [`dispatch`] con token de admin procedente del header HTTP.
@@ -37,8 +46,9 @@ pub async fn dispatch_with_meta(
     params: Option<&Value>,
     meta: &RpcCallMeta,
 ) -> Result<Value, RpcError> {
-    #[cfg(not(feature = "amm-admin-rpc"))]
-    let _ = meta;
+    if LOCAL_ONLY_METHODS.contains(&method) && !meta.local {
+        return Err(RpcError::Unauthorized);
+    }
     match method {
         "rsc_chainId" => rsc_chain_id(ctx, params).await,
         "rsc_getNodeInfo" => rsc_get_node_info(ctx, params).await,
@@ -47,6 +57,7 @@ pub async fn dispatch_with_meta(
         "rsc_getBlock" => rsc_get_block(ctx, params).await,
         "rsc_getBlockByHeight" => rsc_get_block_by_height(ctx, params).await,
         "rsc_getTransaction" => rsc_get_transaction(ctx, params).await,
+        "rsc_getAccountTransactions" => rsc_get_account_transactions(ctx, params).await,
         "rsc_sendTransaction" => rsc_send_transaction(ctx, params).await,
         "rsc_getAccount" => rsc_get_account(ctx, params).await,
         "rsc_getBalance" => rsc_get_balance(ctx, params).await,
@@ -69,6 +80,8 @@ pub async fn dispatch_with_meta(
         "rsc_resetWalletPassword" => rsc_reset_wallet_password(ctx, params).await,
         "rsc_lookupName" => rsc_lookup_name(ctx, params).await,
         "rsc_claimPayDeposit" => rsc_claim_pay_deposit(ctx, params).await,
+        "rsc_issuePayAsset" => rsc_pay_asset(ctx, params, true).await,
+        "rsc_redeemPayAsset" => rsc_pay_asset(ctx, params, false).await,
         "rsc_getSocialProfile" => rsc_get_social_profile(ctx, params).await,
         "rsc_getSocialProfileByHandle" => rsc_get_social_profile_by_handle(ctx, params).await,
         "rsc_getSocialFeed" => rsc_get_social_feed(ctx, params).await,
@@ -82,12 +95,197 @@ pub async fn dispatch_with_meta(
         "rsc_putSocialMail" => rsc_put_social_mail(ctx, params).await,
         "rsc_putSocialMedia" => rsc_put_social_media(ctx, params).await,
         "rsc_getSocialMedia" => rsc_get_social_media(ctx, params).await,
+        "rsc_queryContract" => rsc_query_contract(ctx, params).await,
+        "rsc_getContractInfo" => rsc_get_contract_info(ctx, params).await,
+        "rsc_getCodeInfo" => rsc_get_code_info(ctx, params).await,
+        "rsc_getContractStorage" => rsc_get_contract_storage(ctx, params).await,
+        "rsc_getContractReceipt" => rsc_get_contract_receipt(ctx, params).await,
+        "rsc_getP2pMarket" => rsc_get_p2p_market(ctx, params).await,
+        "rsc_getP2pOrders" => rsc_get_p2p_orders(ctx, params).await,
+        "rsc_listTokens" => rsc_list_tokens(ctx, params).await,
+        "rsc_getTokenBalances" => rsc_get_token_balances(ctx, params).await,
         #[cfg(feature = "amm-admin-rpc")]
         "rsc_adminRegisterAsset" => rsc_admin_register_asset(ctx, params, meta).await,
         #[cfg(feature = "amm-admin-rpc")]
         "rsc_adminCreditAsset" => rsc_admin_credit_asset(ctx, params, meta).await,
         _ => Err(RpcError::MethodNotFound),
     }
+}
+
+fn contracts(ctx: &RpcContext) -> Result<&dyn crate::ContractService, RpcError> {
+    ctx.contracts
+        .as_deref()
+        .ok_or(RpcError::ServiceUnavailable)
+}
+
+/// Dirección de contrato: 64 hex en minúscula, `0x` opcional.
+fn contract_param(map: &serde_json::Map<String, Value>) -> Result<String, RpcError> {
+    let hex = normalize_hex(require_string(map, "contract")?)?;
+    if hex.len() != 64 {
+        return Err(RpcError::InvalidParams);
+    }
+    Ok(hex)
+}
+
+/// `rsc_queryContract` — lectura. Params: `{ "contract", "msg" }`, `msg` es JSON.
+async fn rsc_query_contract(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["contract", "msg"])?;
+    let contract = contract_param(map)?;
+    let msg = map.get("msg").ok_or(RpcError::InvalidParams)?;
+    contracts(ctx)?
+        .query_contract(&contract, msg)
+        .await
+        .map_err(map_service_error)
+}
+
+/// `rsc_getContractInfo` — lectura. Params: `{ "contract" }`.
+async fn rsc_get_contract_info(
+    ctx: &RpcContext,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["contract"])?;
+    let contract = contract_param(map)?;
+    contracts(ctx)?
+        .contract_info(&contract)
+        .await
+        .map_err(map_service_error)
+}
+
+/// `rsc_getCodeInfo` — lectura. Params: `{ "code_id" }`.
+async fn rsc_get_code_info(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["code_id"])?;
+    let code_id = require_u64(map, "code_id")?;
+    contracts(ctx)?
+        .code_info(code_id)
+        .await
+        .map_err(map_service_error)
+}
+
+/// `rsc_getContractStorage` — lectura. Params: `{ "contract", "key" }`, `key` en hex.
+async fn rsc_get_contract_storage(
+    ctx: &RpcContext,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["contract", "key"])?;
+    let contract = contract_param(map)?;
+    let key = decode_hex(require_string(map, "key")?)?;
+    contracts(ctx)?
+        .contract_storage(&contract, &key)
+        .await
+        .map_err(map_service_error)
+}
+
+/// `rsc_getContractReceipt` — lectura. Params: `{ "tx_hash" }`.
+async fn rsc_get_contract_receipt(
+    ctx: &RpcContext,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["tx_hash"])?;
+    let tx_hash = normalize_hex(require_string(map, "tx_hash")?)?;
+    if tx_hash.len() != 64 {
+        return Err(RpcError::InvalidParams);
+    }
+    contracts(ctx)?
+        .contract_receipt(&tx_hash)
+        .await
+        .map_err(map_service_error)
+}
+
+/// `rsc_getP2pMarket` — lectura. Sin parámetros (o `{}`).
+async fn rsc_get_p2p_market(
+    ctx: &RpcContext,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    if params.is_some() && params != Some(&Value::Null) {
+        no_params(params)?;
+    }
+    contracts(ctx)?
+        .p2p_market()
+        .await
+        .map_err(map_service_error)
+}
+
+/// `rsc_getP2pOrders` — lectura. Params: `{ "account" }`.
+async fn rsc_get_p2p_orders(
+    ctx: &RpcContext,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["account"])?;
+    let raw = require_string(map, "account")?.trim();
+    let stripped = raw
+        .strip_prefix("rsc")
+        .or_else(|| raw.strip_prefix("RSC"))
+        .unwrap_or(raw);
+    let account = normalize_id32(stripped)?;
+    contracts(ctx)?
+        .p2p_orders(&account)
+        .await
+        .map_err(map_service_error)
+}
+
+/// Tope de activos por página: cada saldo es una consulta a un contrato.
+pub const TOKEN_PAGE_MAX: u32 = 25;
+
+fn token_page(map: &serde_json::Map<String, Value>) -> Result<(Option<u64>, u32), RpcError> {
+    let start_after = match map.get("start_after") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(require_u64(map, "start_after")?),
+    };
+    let limit = match map.get("limit") {
+        None | Some(Value::Null) => TOKEN_PAGE_MAX,
+        Some(_) => {
+            let limit = require_u64(map, "limit")?;
+            if limit == 0 || limit > u64::from(TOKEN_PAGE_MAX) {
+                return Err(RpcError::InvalidParams);
+            }
+            limit as u32
+        }
+    };
+    Ok((start_after, limit))
+}
+
+fn account_id_param(raw: &str) -> Result<String, RpcError> {
+    let raw = raw.trim();
+    let stripped = raw
+        .strip_prefix("rsc")
+        .or_else(|| raw.strip_prefix("RSC"))
+        .unwrap_or(raw);
+    normalize_id32(stripped)
+}
+
+/// `rsc_listTokens` — lectura. Params: `{ "start_after"?, "limit"? (1..=25), "creator"? }`.
+async fn rsc_list_tokens(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["start_after", "limit", "creator"])?;
+    let (start_after, limit) = token_page(map)?;
+    let creator = optional_nullable_string(map, "creator")?
+        .map(account_id_param)
+        .transpose()?;
+    contracts(ctx)?
+        .token_list(start_after, limit, creator.as_deref())
+        .await
+        .map_err(map_service_error)
+}
+
+/// `rsc_getTokenBalances` — lectura. Params: `{ "account", "start_after"?, "limit"? (1..=25) }`.
+async fn rsc_get_token_balances(
+    ctx: &RpcContext,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["account", "start_after", "limit"])?;
+    let account = account_id_param(require_string(map, "account")?)?;
+    let (start_after, limit) = token_page(map)?;
+    contracts(ctx)?
+        .token_balances(&account, start_after, limit)
+        .await
+        .map_err(map_service_error)
 }
 
 fn reject_unknown_keys(
@@ -126,29 +324,63 @@ async fn rsc_get_node_info(ctx: &RpcContext, params: Option<&Value>) -> Result<V
     serde_json::to_value(info).map_err(|_| RpcError::InternalError)
 }
 
-/// `rsc_createWallet` — el nodo genera la clave y la frase semilla. Params: `{}`.
+/// `rsc_createWallet` — alta firmada por la wallet. Params: `{ "public_key", "signed_transaction" }`.
+/// La frase se genera en el cliente y no viaja.
 async fn rsc_create_wallet(ctx: &RpcContext, params: Option<&Value>) -> Result<Value, RpcError> {
-    no_params(params)?;
-    let wallet = ctx.node.create_wallet().await.map_err(map_service_error)?;
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["public_key", "signed_transaction"])?;
+    reject_wallet_secrets(map)?;
+    let public_key = require_string(map, "public_key")?;
+    let signed = require_string(map, "signed_transaction")?;
+    let wallet = ctx
+        .node
+        .create_wallet(public_key, signed)
+        .await
+        .map_err(map_service_error)?;
     serde_json::to_value(wallet).map_err(|_| RpcError::InternalError)
 }
 
-/// `rsc_createNamedWallet` — reserva el nombre y crea la wallet.
-/// Params: `{ "name", "password" }`. La contraseña no se devuelve.
+/// `rsc_createNamedWallet` — reserva el nombre de una wallet ya firmada.
+/// Params: `{ "name", "password", "public_key", "signed_transaction", "name_claim" }`.
+/// La contraseña no se devuelve. La frase no viaja.
 async fn rsc_create_named_wallet(
     ctx: &RpcContext,
     params: Option<&Value>,
 ) -> Result<Value, RpcError> {
     let map = named_params(params)?;
-    reject_unknown_keys(map, &["name", "password"])?;
+    reject_unknown_keys(
+        map,
+        &[
+            "name",
+            "password",
+            "public_key",
+            "signed_transaction",
+            "name_claim",
+        ],
+    )?;
+    reject_wallet_secrets(map)?;
     let name = require_string(map, "name")?;
     let password = require_string(map, "password")?;
+    let public_key = require_string(map, "public_key")?;
+    let signed = require_string(map, "signed_transaction")?;
+    let claim = require_string(map, "name_claim")?;
     let wallet = ctx
         .node
-        .register_named_wallet(name, password)
+        .register_named_wallet(name, password, public_key, signed, claim)
         .await
         .map_err(map_service_error)?;
     serde_json::to_value(wallet).map_err(|_| RpcError::InternalError)
+}
+
+fn reject_wallet_secrets(map: &serde_json::Map<String, Value>) -> Result<(), RpcError> {
+    if map.contains_key("private_key")
+        || map.contains_key("signing_key")
+        || map.contains_key("seed_phrase")
+        || map.contains_key("mnemonic")
+    {
+        return Err(RpcError::InvalidParams);
+    }
+    Ok(())
 }
 
 /// `rsc_openWallet` — frase y contraseña abren la wallet de ese nombre.
@@ -237,6 +469,45 @@ async fn rsc_link_node_wallet(ctx: &RpcContext, params: Option<&Value>) -> Resul
             .map_err(map_service_error)?
     };
     serde_json::to_value(link).map_err(|_| RpcError::InternalError)
+}
+
+/// `rsc_issuePayAsset` / `rsc_redeemPayAsset`.
+/// Params: `{ "account", "asset", "amount", "reference", "public_key", "signature" }`.
+/// Emisión: firma del operador ligado. Retiro: firma de la cuenta. `amount` es string entero.
+async fn rsc_pay_asset(
+    ctx: &RpcContext,
+    params: Option<&Value>,
+    issue: bool,
+) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(
+        map,
+        &[
+            "account",
+            "asset",
+            "amount",
+            "reference",
+            "public_key",
+            "signature",
+        ],
+    )?;
+    let account = require_string(map, "account")?;
+    let asset = require_string(map, "asset")?;
+    let amount = require_string(map, "amount")?;
+    let reference = require_string(map, "reference")?;
+    let public_key = require_string(map, "public_key")?;
+    let signature = require_string(map, "signature")?;
+    let status = if issue {
+        ctx.node
+            .issue_pay_asset(account, asset, amount, reference, public_key, signature)
+            .await
+    } else {
+        ctx.node
+            .redeem_pay_asset(account, asset, amount, reference, public_key, signature)
+            .await
+    }
+    .map_err(map_service_error)?;
+    Ok(serde_json::json!({ "status": status }))
 }
 
 /// `rsc_claimPayDeposit` — la cadena lee el USDT de la cuenta Pay y lo anota en el ledger.
@@ -337,6 +608,38 @@ async fn rsc_get_transaction(ctx: &RpcContext, params: Option<&Value>) -> Result
         .await
         .map_err(map_service_error)?;
     serde_json::to_value(tx).map_err(|_| RpcError::InternalError)
+}
+
+/// Página por defecto y tope de `rsc_getAccountTransactions`.
+const ACCOUNT_TX_PAGE: u64 = 50;
+const ACCOUNT_TX_MAX: u64 = 200;
+
+/// `rsc_getAccountTransactions` — lectura.
+/// Params: `{ "account": hex32, "limit"?: 1..=200, "before"?: seq }`.
+/// Resultado: `{ account, transactions: [...], next: seq | null }`.
+async fn rsc_get_account_transactions(
+    ctx: &RpcContext,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["account", "limit", "before"])?;
+    let account = normalize_id32(require_string(map, "account")?)?;
+    let limit = match map.get("limit") {
+        None | Some(Value::Null) => ACCOUNT_TX_PAGE,
+        Some(_) => require_u64(map, "limit")?,
+    };
+    if limit == 0 || limit > ACCOUNT_TX_MAX {
+        return Err(RpcError::InvalidParams);
+    }
+    let before = match map.get("before") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(require_u64(map, "before")?),
+    };
+    let limit = usize::try_from(limit).map_err(|_| RpcError::InvalidParams)?;
+    ctx.chain
+        .account_transactions(&account, limit, before)
+        .await
+        .map_err(map_service_error)
 }
 
 /// `rsc_sendTransaction` — escritura protocolaria. Params: `{ "signed_transaction": hex }`.
@@ -900,6 +1203,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v["node_id"], "node-1");
+        assert_eq!(v["currency_symbol"], "RSK");
+        assert_eq!(v["currency_logo"], "rsk-logo.png");
         assert!(v.get("private_key").is_none());
     }
 
@@ -1036,6 +1341,30 @@ mod tests {
         .unwrap();
         assert_eq!(v["status"], "included");
         assert_eq!(v["index"], 0);
+    }
+
+    #[tokio::test]
+    async fn get_account_transactions_checks_params() {
+        let account = "ab".repeat(32);
+        for params in [
+            json!({}),
+            json!({"account": "ab".repeat(31)}),
+            json!({"account": account, "limit": 0}),
+            json!({"account": account, "limit": 201}),
+            json!({"account": account, "before": "1"}),
+            json!({"account": account, "after": 1}),
+        ] {
+            assert_eq!(
+                call("rsc_getAccountTransactions", params).await.unwrap_err(),
+                RpcError::InvalidParams
+            );
+        }
+        assert_eq!(
+            call("rsc_getAccountTransactions", json!({"account": account, "limit": 10, "before": 5}))
+                .await
+                .unwrap_err(),
+            RpcError::ServiceUnavailable
+        );
     }
 
     #[tokio::test]
@@ -1312,6 +1641,7 @@ mod tests {
             asset_id: "aa".repeat(32),
             decimals: 6,
             symbol: "tUSDC".into(),
+            logo: None,
         }
     }
 
@@ -1729,6 +2059,7 @@ mod tests {
             let ctx = admin_ctx(MockAmm::default(), "hdr-secret");
             let meta = RpcCallMeta {
                 admin_token: Some("hdr-secret".into()),
+                local: false,
             };
             let v = dispatch_with_meta(
                 &ctx,

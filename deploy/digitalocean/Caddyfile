@@ -1,17 +1,39 @@
 {
-	auto_https off
 	servers {
-		protocols h1
+		protocols h1 h2
 	}
 }
 
-http://{$RSC_PUBLIC_HOST} {
+(rsc_site) {
 	encode gzip
 
 	handle /peer {
 		root * /srv/rsc
 		rewrite * /peer.txt
 		file_server
+	}
+
+	# Fotos y videos por hash. Caddy los lee del volumen del nodo y responde Range, así el video se reproduce mientras baja.
+	@media_file path_regexp media_file ^/media/([0-9a-f]{64})$
+	handle @media_file {
+		root * /srv/rsc/chain/social-media
+		rewrite * /{re.media_file.1}
+		header Cache-Control "public, max-age=31536000, immutable"
+		header Access-Control-Allow-Origin "*"
+		header Content-Type application/octet-stream video/mp4
+		file_server
+	}
+
+	handle /media {
+		request_body {
+			max_size 51MB
+		}
+		reverse_proxy chain:8544 {
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 180s
+			}
+		}
 	}
 
 	@api path /rpc /rpc/* /health /swap /swap/* /wallet /wallet/* /mobile /mobile/* /community /community/*
@@ -42,4 +64,22 @@ http://{$RSC_PUBLIC_HOST} {
 		try_files {path} /index.html
 		file_server
 	}
+}
+
+# HTTP del nombre público va a HTTPS. El bloque http:// de abajo no debe atender este nombre.
+http://{$RSC_PUBLIC_HOST} {
+	redir https://{host}{uri} 308
+}
+
+# Certificado automático para el nombre.
+{$RSC_PUBLIC_HOST} {
+	header Strict-Transport-Security "max-age=31536000"
+	import rsc_site
+}
+
+# Nodos ya instalados llaman por IP (`http://<ip>/rpc`) y una IP no tiene certificado.
+# Aquí se lee y se envían transacciones firmadas. El gateway rechaza en HTTP las
+# rutas de wallet que llevan frase o contraseña.
+http:// {
+	import rsc_site
 }

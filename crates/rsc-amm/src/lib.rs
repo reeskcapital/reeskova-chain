@@ -67,8 +67,9 @@ pub use types::{
 
 #[cfg(feature = "native")]
 pub use native::{
-    sign_amm_tx, AmmExecutionResult, AmmInstruction, AmmRuntime, AmmStore, BlockContext,
-    NativeAmmError,
+    sign_amm_tx, sign_asset_transfer_tx, sign_issue_asset_tx, sign_redeem_asset_tx,
+    AmmExecutionResult, AmmInstruction, AmmRuntime,
+    AmmStore, BlockContext, NativeAmmError,
 };
 
 #[cfg(test)]

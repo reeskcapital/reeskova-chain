@@ -39,8 +39,15 @@ fn main() -> ExitCode {
         community_backend,
         timeout: Duration::from_secs(timeout),
         health_ttl: Duration::from_secs(2),
-        rate_per_window: 120,
+        rate_per_window: std::env::var("RSC_GATEWAY_RATE_PER_MIN")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(120),
         rate_window: Duration::from_secs(60),
+        trust_private_proxies: std::env::var("RSC_GATEWAY_TRUST_PRIVATE_PROXY").ok().as_deref()
+            == Some("1"),
+        secrets_need_tls: std::env::var("RSC_GATEWAY_SECRETS_NEED_TLS").ok().as_deref()
+            == Some("1"),
         max_body: 1024 * 1024,
         registry_url: std::env::var("RSC_REGISTRY_URL")
             .ok()

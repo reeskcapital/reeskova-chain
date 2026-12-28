@@ -681,7 +681,7 @@ fn finalize_held(
     Ok(rsc_rpc::encode_hex(&hash.0 .0))
 }
 
-fn import_block(
+pub(crate) fn import_block(
     body: &mut ChainBody,
     pool: &Mempool,
     block: &Block,
@@ -717,6 +717,9 @@ fn import_block(
             .database()
             .write(batch)
             .map_err(|err| err.to_string())?;
+    } else if let Some(raw) = native_payload_tx(&ledger_only)? {
+        let id = import_native_block(body, block, &raw.0)?;
+        pool.remove_committed(&[id]);
     } else {
         let root = body.state.state_root().map_err(|err| err.to_string())?;
         let version = body.state.version().map_err(|err| err.to_string())?;
@@ -725,14 +728,50 @@ fn import_block(
             .unwrap_or(0);
         let mut transition = StateTransition::new(root, version);
         let mut plans = Vec::new();
+        let mut receipt = None;
         for raw in &ledger_only {
             let transaction =
                 Transaction::from_canonical_bytes(&raw.0).map_err(|err| err.to_string())?;
+            if super::contracts::is_contract(&transaction) {
+                if ledger_only.len() != 1 {
+                    return Err("transacción de contrato acompañada".into());
+                }
+                let plan = super::contracts::plan_contract_block(
+                    &body.state,
+                    &body.store.database(),
+                    &transaction,
+                    &raw.0,
+                    &block.header,
+                )
+                .map_err(super::contracts::PlanError::into_message)?;
+                transition = plan.transition;
+                plans.extend(plan.fee_plan);
+                receipt = Some((*transaction.id().0.as_bytes(), plan.receipt));
+                ids.push(rsc_core::TransactionId(Hash(
+                    *transaction.id().0.as_bytes(),
+                )));
+                continue;
+            }
             let rsc_ledger::TransactionPayload::Transfer { recipient, amount } =
                 transaction.payload.clone()
             else {
                 return Err("payload distinto".into());
             };
+            // v2 trae la clave: el seguidor comprueba la firma igual que la admisión.
+            // v1 solo aparece en bloques ya escritos; no trae clave para verificarla.
+            if transaction.version == rsc_ledger::TRANSACTION_VERSION_V2 {
+                let sender: rsc_state::AccountId = transaction.sender.into();
+                let account = body
+                    .state
+                    .get_account(&sender)
+                    .map_err(|err| err.to_string())?
+                    .ok_or("cuenta emisora ausente")?;
+                let verified = Transaction::from_verified_wire(&raw.0, &account.owner_key_id())
+                    .map_err(|err| err.to_string())?;
+                if verified != transaction {
+                    return Err("transacción canónica distinta".into());
+                }
+            }
             if let Some(plan) = push_transfer_operation(
                 &mut transition,
                 transaction.sender,
@@ -764,6 +803,9 @@ fn import_block(
             .map_err(|err| err.to_string())?;
         if Hash(*commitment.new_root().as_bytes()) != block.header.state_root {
             return Err("state root distinto".into());
+        }
+        if let Some((tx_hash, receipt)) = &receipt {
+            super::contracts::stage_receipt(&mut batch, tx_hash, receipt)?;
         }
         body.store
             .stage_canonical(&mut batch, block)
@@ -809,6 +851,103 @@ fn import_block(
         }
     }
     Ok(())
+}
+
+/// La transacción AMM o de activos del bloque, si es de ese tipo. Va sola en su bloque.
+fn native_payload_tx<'a>(
+    ledger_only: &[&'a rsc_chain::RawTransaction],
+) -> Result<Option<&'a rsc_chain::RawTransaction>, String> {
+    let mut found = None;
+    for raw in ledger_only {
+        let transaction =
+            Transaction::from_canonical_bytes(&raw.0).map_err(|err| err.to_string())?;
+        if matches!(
+            transaction.payload,
+            rsc_ledger::TransactionPayload::Amm { .. }
+                | rsc_ledger::TransactionPayload::TransferAsset { .. }
+                | rsc_ledger::TransactionPayload::IssueAsset { .. }
+                | rsc_ledger::TransactionPayload::RedeemAsset { .. }
+        ) {
+            if ledger_only.len() != 1 {
+                return Err("transacción nativa acompañada".into());
+            }
+            found = Some(*raw);
+        }
+    }
+    Ok(found)
+}
+
+/// Aplica en un seguidor un bloque con una transacción AMM o `TransferAsset`.
+///
+/// Misma ejecución que el productor (`AmmRuntime::stage_transaction`) y misma raíz de
+/// estado esperada. La v2 se verifica contra la clave dueña de la cuenta. v1 solo se
+/// acepta para AMM: es historia ya escrita en la cadena y no trae clave para comprobarla.
+fn import_native_block(
+    body: &mut ChainBody,
+    block: &Block,
+    raw: &[u8],
+) -> Result<rsc_core::TransactionId, String> {
+    let transaction = Transaction::from_canonical_bytes(raw).map_err(|err| err.to_string())?;
+    let legacy_amm = transaction.version == rsc_ledger::TRANSACTION_VERSION_V1
+        && matches!(
+            transaction.payload,
+            rsc_ledger::TransactionPayload::Amm { .. }
+        );
+    if !legacy_amm {
+        let sender: rsc_state::AccountId = transaction.sender.into();
+        let account = body
+            .state
+            .get_account(&sender)
+            .map_err(|err| err.to_string())?
+            .ok_or("cuenta emisora ausente")?;
+        let verified = Transaction::from_verified_wire(raw, &account.owner_key_id())
+            .map_err(|err| err.to_string())?;
+        if verified != transaction {
+            return Err("transacción canónica distinta".into());
+        }
+    }
+    let id = transaction.id();
+    let version = body.state.version().map_err(|err| err.to_string())?;
+    let next = version.checked_add(1).ok_or("versión de estado agotada")?;
+    let runtime = rsc_amm::native::AmmRuntime::new(
+        body.store.database(),
+        rsc_state::State::open(body.store.database()).map_err(|err| err.to_string())?,
+    );
+    let mut batch = rsc_storage::StorageBatch::new();
+    let result = runtime
+        .stage_transaction(
+            &mut batch,
+            &transaction,
+            rsc_amm::native::BlockContext {
+                height: block.header.height,
+                new_state_version: next,
+            },
+        )
+        .map_err(|err| err.to_string())?;
+    let commitment = result.state_commitment;
+    if commitment.previous_version() != version || commitment.new_version() != next {
+        return Err("transición distinta".into());
+    }
+    if Hash(*commitment.new_root().as_bytes()) != block.header.state_root {
+        return Err("state root distinto".into());
+    }
+    let mut ledger = rebuild_ledger(&body.store)?;
+    ledger.append(id).map_err(|err| err.to_string())?;
+    let ledger_root = ledger.root();
+    body.store
+        .stage_canonical(&mut batch, block)
+        .map_err(|err| err.to_string())?;
+    body.store
+        .database()
+        .write(batch)
+        .map_err(|err| err.to_string())?;
+    if body.state.state_root().map_err(|err| err.to_string())? != commitment.new_root() {
+        return Err("state root distinto".into());
+    }
+    if rebuild_ledger(&body.store)?.root() != ledger_root {
+        return Err("ledger distinto".into());
+    }
+    Ok(rsc_core::TransactionId(Hash(*id.0.as_bytes())))
 }
 
 #[cfg(test)]
