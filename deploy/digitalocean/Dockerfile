@@ -19,6 +19,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY .cargo .cargo
 COPY crates crates
 COPY network network
+COPY contracts contracts
 COPY deploy/digitalocean/genesis.json deploy/public-rpc/var/genesis.json
 
 RUN cargo build --locked --release \
