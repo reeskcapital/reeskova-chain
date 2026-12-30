@@ -23,6 +23,7 @@ mod backend;
 mod call;
 mod engine;
 mod overlay;
+mod probestack;
 mod registry;
 
 pub use address::{contract_address, format_address, format_hex, parse_address, REGISTRY_SPACE};
