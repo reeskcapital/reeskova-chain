@@ -4,9 +4,9 @@ Estado: diseño listo para implementar. Sin servidor web externo: todo corre ent
 
 ## 1. Objetivo
 
-Hacer funcionar el apartado **P2P** que está dentro de **Wallet** en `rsc-mining` (`screens/WalletScreen.tsx`, vista `p2p`), permitiendo comprar y vender RSK entre usuarios contra moneda fiat (Pix, transferencia, Mercado Pago, etc.) sin servidor intermedio:
+Hacer funcionar el apartado **P2P** que está dentro de **Wallet** en `rsc-mining` (`screens/WalletScreen.tsx`, vista `p2p`), permitiendo comprar y vender REESK entre usuarios contra moneda fiat (Pix, transferencia, Mercado Pago, etc.) sin servidor intermedio:
 
-- **Libro de ofertas, custodia de RSK y reputación:** on-chain, en un contrato CosmWasm (`rsc-p2p-escrow`) sobre `rsc_chain`. Se consulta directo con `rsc_queryContract`.
+- **Libro de ofertas, custodia de REESK y reputación:** on-chain, en un contrato CosmWasm (`rsc-p2p-escrow`) sobre `rsc_chain`. Se consulta directo con `rsc_queryContract`.
 - **Datos privados del pago (clave Pix/CBU, chat del trade y comprobante):** entre comprador y vendedor usando el buzón directo que el nodo y `rsc-mining` ya tienen (`rsc_putSocialMail`, `rsc_getSocialMailbox`, `rsc_putSocialMedia`), cifrado de extremo a extremo con claves X25519 publicadas en el anuncio/trade.
 
 Ningún dato personal (clave Pix, CPF, nombre real, comprobante) se guarda en el contrato ni viaja en claro por el nodo.
@@ -15,7 +15,7 @@ Ningún dato personal (clave Pix, CPF, nombre real, comprobante) se guarda en el
 
 | Pieza | Estado actual | Qué hay que hacer |
 | --- | --- | --- |
-| Motor CosmWasm en `rsc_chain` (`crates/rsc-contracts` + `network/node/src/contracts.rs`) | Listo. Ejecuta `StoreCode`, `Instantiate`, `Execute`, cobra gas, envía `arsk` con `BankMsg::Send` y expone `rsc_queryContract`. | Nada en el motor. |
+| Motor CosmWasm en `rsc_chain` (`crates/rsc-contracts` + `network/node/src/contracts.rs`) | Listo. Ejecuta `StoreCode`, `Instantiate`, `Execute`, cobra gas, envía `areesk` con `BankMsg::Send` y expone `rsc_queryContract`. | Nada en el motor. |
 | Buzón directo y adjuntos en el nodo (`rsc_putSocialMail`, `rsc_getSocialMailbox`, `rsc_putSocialMedia`) | Listo y ya usado por `D:\rsc-mining\lib\socialChain.ts`. | Cifrar el cuerpo de los mensajes P2P (X25519 + ChaCha20-Poly1305 / AES-GCM) para que el nodo solo vea ciphertext real. |
 | Contrato `rsc-p2p-escrow` | No existe en `rsc_chain` (hay una referencia previa en Solidity en `D:\escrow-p2p`). | Escribirlo en Rust/CosmWasm y compilarlo a `.wasm`. |
 | Herramienta de despliegue de contratos | No existe fuera de tests. | Binario/script en `rsc_chain` para hacer `StoreCode` + `Instantiate` contra el RPC del nodo. |
@@ -55,9 +55,9 @@ struct Config {
     arbiter: Addr,                // cuenta o contrato multisig que resuelve disputas
     arbiter_enc_pubkey: [u8; 32], // X25519 para recibir pruebas cifradas en disputa
     treasury: Addr,               // recibe comisiones
-    fixed_fee: Uint128,           // arsk cobrados solo cuando el comprador recibe RSK
-    min_trade: Uint128,           // arsk
-    max_trade: Uint128,           // arsk
+    fixed_fee: Uint128,           // areesk cobrados solo cuando el comprador recibe REESK
+    min_trade: Uint128,           // areesk
+    max_trade: Uint128,           // areesk
     payment_window_secs: u64,     // ej. 1800 (30 min) para marcar pagado
     dispute_after_secs: u64,      // ej. 900 (15 min) tras marcar pagado para abrir disputa
     max_open_trades_per_buyer: u32,
@@ -68,12 +68,12 @@ struct SellAd {
     id: u64,
     seller: Addr,
     seller_enc_pubkey: [u8; 32],  // X25519 del vendedor para el canal privado
-    available: Uint128,           // arsk libres para tomar
-    reserved: Uint128,            // arsk bloqueados en trades activos
-    min_take: Uint128,            // arsk mínimo por trade
-    max_take: Uint128,            // arsk máximo por trade
+    available: Uint128,           // areesk libres para tomar
+    reserved: Uint128,            // areesk bloqueados en trades activos
+    min_take: Uint128,            // areesk mínimo por trade
+    max_take: Uint128,            // areesk máximo por trade
     fiat_currency: String,        // "BRL", "USD", "ARS", etc. (3–5 chars)
-    unit_price_minor: u64,        // precio de 1 RSK en centavos (ej. 502 = 5,02 BRL)
+    unit_price_minor: u64,        // precio de 1 REESK en centavos (ej. 502 = 5,02 BRL)
     payment_methods: Vec<String>, // ej. ["pix", "mp", "ted"] (códigos cortos, sin datos personales)
     terms: String,                // nota pública opcional (máx. 160 chars)
     open: bool,
@@ -87,7 +87,7 @@ struct Trade {
     buyer: Addr,
     seller_enc_pubkey: [u8; 32],
     buyer_enc_pubkey: [u8; 32],
-    amount: Uint128,              // arsk en custodia
+    amount: Uint128,              // areesk en custodia
     fee: Uint128,                 // copia de fixed_fee al abrir el trade
     fiat_currency: String,
     unit_price_minor: u64,
@@ -102,7 +102,7 @@ struct Trade {
 struct TraderStats {
     completed_trades: u64,
     disputed_trades: u64,
-    volume_arsk: Uint128,
+    volume_areesk: Uint128,
 }
 ```
 
@@ -110,9 +110,9 @@ struct TraderStats {
 
 | Mensaje | Quién firma | Fondos adjuntos | Qué hace |
 | --- | --- | --- | --- |
-| `CreateSellAd { seller_enc_pubkey, min_take, max_take, fiat_currency, unit_price_minor, payment_methods, terms }` | Vendedor | RSK a vender (`arsk`) | Crea anuncio abierto con `available = funds`. |
+| `CreateSellAd { seller_enc_pubkey, min_take, max_take, fiat_currency, unit_price_minor, payment_methods, terms }` | Vendedor | REESK a vender (`areesk`) | Crea anuncio abierto con `available = funds`. |
 | `UpdateSellAd { ad_id, unit_price_minor?, min_take?, max_take?, payment_methods?, terms? }` | Vendedor | No | Ajusta condiciones para futuros trades (no afecta los ya abiertos). |
-| `TopUpAd { ad_id }` | Vendedor | RSK extra | Suma a `available`. |
+| `TopUpAd { ad_id }` | Vendedor | REESK extra | Suma a `available`. |
 | `WithdrawAd { ad_id, amount }` | Vendedor | No | Retira de `available`. Nunca toca `reserved`. |
 | `CloseAd { ad_id }` | Vendedor | No | Devuelve todo `available` y cierra el anuncio. Los trades activos siguen hasta terminar. |
 | `TakeSellAd { ad_id, amount, payment_method, buyer_enc_pubkey }` | Comprador | No | Pasa `amount` de `available` a `reserved` y crea un `Trade` en `Funded` con vencimiento `ahora + payment_window_secs`. |
@@ -153,9 +153,9 @@ Cuando existe un `Trade` activo (`trade_id`):
 3. **`screens/WalletScreen.tsx` (vista `p2p`)**:
    - Quitar `soon()` del botón **P2P** de la home de Wallet (`setView('p2p')`).
    - **Pestaña Comprar:** filtros de moneda/método/monto, tarjetas de anuncios abiertos con precio, límites y reputación del vendedor, y botón **Comprar** que abre el modal de monto y ejecuta `TakeSellAd`.
-   - **Pestaña Vender:** formulario para publicar anuncio bloqueando RSK (`CreateSellAd`) y lista de mis anuncios para recargar, retirar o cerrar.
-   - **Pestaña Mis órdenes:** trades activos con cuenta regresiva, datos de pago descifrados, chat + adjunto de comprobante, botón **Ya pagué** (comprador), **Liberar RSK** (vendedor) y **Abrir disputa**.
-   - Ajustar el texto de subtítulo a RSK en V1 (o sumar USDT más adelante si se habilita en contratos).
+   - **Pestaña Vender:** formulario para publicar anuncio bloqueando REESK (`CreateSellAd`) y lista de mis anuncios para recargar, retirar o cerrar.
+   - **Pestaña Mis órdenes:** trades activos con cuenta regresiva, datos de pago descifrados, chat + adjunto de comprobante, botón **Ya pagué** (comprador), **Liberar REESK** (vendedor) y **Abrir disputa**.
+   - Ajustar el texto de subtítulo a REESK en V1 (o sumar USDT más adelante si se habilita en contratos).
 
 ## 7. Orden de implementación
 
@@ -163,4 +163,4 @@ Cuando existe un `Trade` activo (`trade_id`):
 2. **CLI/script de despliegue** (`StoreCode` + `Instantiate`) y prueba real levantando el nodo local/testnet, guardando la dirección del contrato.
 3. **Opcional en `network/node`:** conectar `rsc_getP2pOrders` al contrato configurado para que `chainView.ts` también reciba las órdenes sin cambios extra.
 4. **`chainContract.ts` + `p2pEscrow.ts` + UI de `WalletScreen.tsx`** en `rsc-mining`, con mensajería cifrada sobre `rsc_putSocialMail`.
-5. Prueba de punta a punta con dos wallets (vendedor publica → comprador toma → datos Pix cifrados → comprador marca pagado → vendedor libera → comprador recibe RSK).
+5. Prueba de punta a punta con dos wallets (vendedor publica → comprador toma → datos Pix cifrados → comprador marca pagado → vendedor libera → comprador recibe REESK).

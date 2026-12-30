@@ -1,7 +1,7 @@
 //! Adaptador de [`ChainStore`] sobre `rsc-storage`.
 //!
-//! Persiste bloques y el índice de hijos. La altura canónica se recorre
-//! desde el tip, igual que el store en memoria. No es un segundo índice.
+//! Persiste bloques, el índice de hijos y un índice por altura canónica.
+//! Si el índice por altura no acompaña al tip, se recorre desde el tip.
 
 use crate::block::Block;
 use crate::codec::{decode_block, encode_block};
@@ -73,7 +73,64 @@ impl RocksDbChainStore {
             &encode_hash_list(&children),
         );
         batch.put(ColumnFamily::Default, TIP_KEY, Self::hash_bytes(&hash));
+        batch.put(
+            ColumnFamily::BlockByHeight,
+            &block.header.height.0.to_be_bytes(),
+            Self::hash_bytes(&hash),
+        );
         Ok(hash)
+    }
+
+    /// Completa el índice por altura de una cadena guardada antes de que existiera.
+    ///
+    /// Recorre desde el tip hasta la primera altura ya indexada.
+    pub fn backfill_heights(&self) -> Result<(), ChainError> {
+        let Some(tip) = self.get_canonical_tip()? else {
+            return Ok(());
+        };
+        let Some(head) = self.get_block(&tip)? else {
+            return Ok(());
+        };
+        if self.indexed_height(head.header.height)? == Some(tip)
+            && self.indexed_height(BlockHeight::GENESIS)?.is_some()
+        {
+            return Ok(());
+        }
+        let mut missing = Vec::new();
+        let mut current = tip;
+        while let Some(block) = self.get_block(&current)? {
+            let height = block.header.height;
+            if self.indexed_height(height)? != Some(current) {
+                missing.push((height, current));
+            }
+            if height == BlockHeight::GENESIS {
+                break;
+            }
+            current = block.header.previous_block_hash;
+        }
+        // El génesis va al final: su presencia marca un índice completo.
+        for chunk in missing.chunks(4096) {
+            let mut batch = StorageBatch::new();
+            for (height, hash) in chunk {
+                batch.put(
+                    ColumnFamily::BlockByHeight,
+                    &height.0.to_be_bytes(),
+                    Self::hash_bytes(hash),
+                );
+            }
+            self.database.write(batch).map_err(|_| ChainError::Store)?;
+        }
+        Ok(())
+    }
+
+    fn indexed_height(&self, height: BlockHeight) -> Result<Option<BlockHash>, ChainError> {
+        let value = self
+            .database
+            .get(ColumnFamily::BlockByHeight, &height.0.to_be_bytes())
+            .map_err(|_| ChainError::Store)?;
+        value
+            .map(|value| Self::hash_from_bytes(value.as_bytes()))
+            .transpose()
     }
 
     fn read_children(&self, parent: &BlockHash) -> Result<Vec<BlockHash>, ChainError> {
@@ -124,6 +181,17 @@ impl ChainStore for RocksDbChainStore {
         let Some(mut current) = self.get_canonical_tip()? else {
             return Ok(None);
         };
+        let Some(tip) = self.get_block(&current)? else {
+            return Ok(None);
+        };
+        if height.0 > tip.header.height.0 {
+            return Ok(None);
+        }
+        if self.indexed_height(tip.header.height)? == Some(current) {
+            if let Some(hash) = self.indexed_height(height)? {
+                return Ok(Some(hash));
+            }
+        }
         loop {
             let Some(block) = self.get_block(&current)? else {
                 return Ok(None);

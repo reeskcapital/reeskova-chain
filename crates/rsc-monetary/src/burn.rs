@@ -88,7 +88,7 @@ mod tests {
     use crate::supply::SupplyTracker;
 
     #[test]
-    fn split_1000_rsk() {
+    fn split_1000_reesk() {
         let gross = Amount(1_000 * AMOUNT_SCALE);
         let split = BurnEngine::split(gross).unwrap();
         assert_eq!(split.burned, Amount(300 * AMOUNT_SCALE));

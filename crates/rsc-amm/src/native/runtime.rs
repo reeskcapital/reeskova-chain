@@ -530,16 +530,16 @@ impl AmmRuntime {
         Ok(AmmStore::load(&self.db)?)
     }
 
-    /// Crea el pool RSK/USDT, deposita el colateral y lo deja activo.
+    /// Crea el pool REESK/USDT, deposita el colateral y lo deja activo.
     ///
     /// Los montos son por activo, no por el orden canónico del par. `provider`
     /// tiene que estar en la lista de governors: activar el pool exige autoridad.
     pub fn open_collateral_pool(
         &self,
         provider: AccountId,
-        rsk: crate::types::AssetId,
+        reesk: crate::types::AssetId,
         usdt: crate::types::AssetId,
-        rsk_amount: Amount,
+        reesk_amount: Amount,
         usdt_amount: Amount,
     ) -> Result<crate::types::PoolId, NativeAmmError> {
         let mut assets = AssetLedger::load(&self.db).map_err(|_| NativeAmmError::Storage)?;
@@ -554,17 +554,17 @@ impl AmmRuntime {
                 &catalog,
                 &authority,
                 provider,
-                rsk,
+                reesk,
                 usdt,
                 fee,
                 height,
             )?
         };
         let asset_a = store.pools.get_pool(&pool_id)?.identity.asset_a;
-        let (max_amount_a, max_amount_b) = if asset_a == rsk {
-            (rsk_amount, usdt_amount)
+        let (max_amount_a, max_amount_b) = if asset_a == reesk {
+            (reesk_amount, usdt_amount)
         } else {
-            (usdt_amount, rsk_amount)
+            (usdt_amount, reesk_amount)
         };
         {
             let catalog = AssetsCatalog::new(&assets);

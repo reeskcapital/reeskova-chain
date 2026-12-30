@@ -40,7 +40,7 @@ mod tests {
         BuyAdsResponse, SellAdsResponse, StatsResponse, TradeRoleFilter, TradesResponse,
     };
     use crate::state::{
-        load_buy_ad, load_sell_ad, load_trade, Trade, TradeStatus, TraderStats, ARSK_SCALE,
+        load_buy_ad, load_sell_ad, load_trade, Trade, TradeStatus, TraderStats, AREESK_SCALE,
         NATIVE_DENOM,
     };
     use cosmwasm_std::testing::{
@@ -48,19 +48,19 @@ mod tests {
     };
     use cosmwasm_std::{from_json, Addr, BankMsg, Coin, CosmosMsg, OwnedDeps, Timestamp, Uint128};
 
-    const FEE_RSK_TENTH: u128 = ARSK_SCALE / 10; // 0.1 RSK
-    const ONE_RSK: u128 = ARSK_SCALE;
+    const FEE_REESK_TENTH: u128 = AREESK_SCALE / 10; // 0.1 REESK
+    const ONE_REESK: u128 = AREESK_SCALE;
 
     fn hex_pk(byte: u8) -> String {
         format!("{:02x}", byte).repeat(32)
     }
 
-    fn rsk(n: u128) -> Uint128 {
-        Uint128::from(n * ONE_RSK)
+    fn reesk(n: u128) -> Uint128 {
+        Uint128::from(n * ONE_REESK)
     }
 
-    fn coin_rsk(n: u128) -> Vec<Coin> {
-        vec![Coin::new(n * ONE_RSK, NATIVE_DENOM)]
+    fn coin_reesk(n: u128) -> Vec<Coin> {
+        vec![Coin::new(n * ONE_REESK, NATIVE_DENOM)]
     }
 
     struct Harness {
@@ -92,9 +92,9 @@ mod tests {
                 arbiter: arbiter.to_string(),
                 arbiter_enc_pubkey: hex_pk(0xa1),
                 treasury: treasury.to_string(),
-                fixed_fee: Uint128::from(FEE_RSK_TENTH),
-                min_trade: rsk(1),
-                max_trade: rsk(10_000),
+                fixed_fee: Uint128::from(FEE_REESK_TENTH),
+                min_trade: reesk(1),
+                max_trade: reesk(10_000),
                 payment_window_secs: 1_800,
                 dispute_after_secs: 900,
                 max_open_trades_per_buyer: 3,
@@ -250,11 +250,11 @@ mod tests {
 
         h.exec(
             &seller,
-            &coin_rsk(100),
+            &coin_reesk(100),
             ExecuteMsg::CreateSellAd {
                 seller_enc_pubkey: hex_pk(0x11),
-                min_take: rsk(10),
-                max_take: rsk(50),
+                min_take: reesk(10),
+                max_take: reesk(50),
                 fiat_currency: "brl".into(),
                 unit_price_minor: 502, // R$ 5,02
                 payment_methods: vec!["BANK".into(), "ted".into()],
@@ -280,14 +280,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(book.ads.len(), 1);
-        assert_eq!(book.ads[0].ad.available, rsk(100));
+        assert_eq!(book.ads[0].ad.available, reesk(100));
 
         h.exec(
             &buyer,
             &[],
             ExecuteMsg::TakeSellAd {
                 ad_id: 1,
-                amount: rsk(20),
+                amount: reesk(20),
                 payment_method: "bank".into(),
                 buyer_enc_pubkey: hex_pk(0x22),
             },
@@ -298,7 +298,7 @@ mod tests {
         assert_eq!(tr.fiat_amount_minor, Uint128::from(20u128 * 502));
         assert_eq!(tr.status, TradeStatus::Funded);
 
-        // Sin pago marcado, el vendedor no puede sacar el RSK de custodia.
+        // Sin pago marcado, el vendedor no puede sacar el REESK de custodia.
         assert!(matches!(
             h.exec(&seller, &[], ExecuteMsg::Release { trade_id: 1 }),
             Err(EscrowError::InvalidTradeStatus)
@@ -327,13 +327,13 @@ mod tests {
         assert_eq!(
             payouts,
             vec![
-                (buyer.to_string(), 20 * ONE_RSK - FEE_RSK_TENTH),
-                (treasury.to_string(), FEE_RSK_TENTH),
+                (buyer.to_string(), 20 * ONE_REESK - FEE_REESK_TENTH),
+                (treasury.to_string(), FEE_REESK_TENTH),
             ]
         );
         assert_eq!(h.trader_stats(&seller).completed_trades, 1);
         assert_eq!(h.trader_stats(&buyer).completed_trades, 1);
-        assert_eq!(h.stats().total_fees_collected.u128(), FEE_RSK_TENTH);
+        assert_eq!(h.stats().total_fees_collected.u128(), FEE_REESK_TENTH);
 
         let recent: TradesResponse = from_json(
             query(
@@ -358,11 +358,11 @@ mod tests {
 
         h.exec(
             &seller,
-            &coin_rsk(30),
+            &coin_reesk(30),
             ExecuteMsg::CreateSellAd {
                 seller_enc_pubkey: hex_pk(0x11),
-                min_take: rsk(5),
-                max_take: rsk(20),
+                min_take: reesk(5),
+                max_take: reesk(20),
                 fiat_currency: "USD".into(),
                 unit_price_minor: 100,
                 payment_methods: vec!["zelle".into()],
@@ -377,7 +377,7 @@ mod tests {
             &[],
             ExecuteMsg::TakeSellAd {
                 ad_id: 1,
-                amount: rsk(10),
+                amount: reesk(10),
                 payment_method: "zelle".into(),
                 buyer_enc_pubkey: hex_pk(0x22),
             },
@@ -391,16 +391,16 @@ mod tests {
             .exec(&buyer, &[], ExecuteMsg::CancelTrade { trade_id: 1 })
             .unwrap();
         assert!(payouts.is_empty());
-        assert_eq!(load_sell_ad(&h.deps.storage, 1).unwrap().unwrap().available, rsk(30));
+        assert_eq!(load_sell_ad(&h.deps.storage, 1).unwrap().unwrap().available, reesk(30));
 
-        // Trade 2: comprador toma 12 RSK, vendedor cierra el anuncio (recibe los 18 libres),
-        // luego vence el plazo y cualquiera dispara `Expire` -> los 12 RSK van directo al vendedor.
+        // Trade 2: comprador toma 12 REESK, vendedor cierra el anuncio (recibe los 18 libres),
+        // luego vence el plazo y cualquiera dispara `Expire` -> los 12 REESK van directo al vendedor.
         h.exec(
             &buyer,
             &[],
             ExecuteMsg::TakeSellAd {
                 ad_id: 1,
-                amount: rsk(12),
+                amount: reesk(12),
                 payment_method: "zelle".into(),
                 buyer_enc_pubkey: hex_pk(0x22),
             },
@@ -409,7 +409,7 @@ mod tests {
         let close_payout = h
             .exec(&seller, &[], ExecuteMsg::CloseSellAd { ad_id: 1 })
             .unwrap();
-        assert_eq!(close_payout, vec![(seller.to_string(), 18 * ONE_RSK)]);
+        assert_eq!(close_payout, vec![(seller.to_string(), 18 * ONE_REESK)]);
 
         assert!(matches!(
             h.exec(&outsider, &[], ExecuteMsg::Expire { trade_id: 2 }),
@@ -419,7 +419,7 @@ mod tests {
         let exp_payout = h
             .exec(&outsider, &[], ExecuteMsg::Expire { trade_id: 2 })
             .unwrap();
-        assert_eq!(exp_payout, vec![(seller.to_string(), 12 * ONE_RSK)]);
+        assert_eq!(exp_payout, vec![(seller.to_string(), 12 * ONE_REESK)]);
         assert_eq!(h.trader_stats(&buyer).expired_as_buyer, 1);
         assert_eq!(h.contract_balance, 0);
     }
@@ -438,9 +438,9 @@ mod tests {
             &[],
             ExecuteMsg::CreateBuyAd {
                 buyer_enc_pubkey: hex_pk(0x33),
-                wanted: rsk(50),
-                min_take: rsk(5),
-                max_take: rsk(50),
+                wanted: reesk(50),
+                min_take: reesk(5),
+                max_take: reesk(50),
                 fiat_currency: "ARS".into(),
                 unit_price_minor: 120_000,
                 payment_methods: vec!["mp".into()],
@@ -467,10 +467,10 @@ mod tests {
         .unwrap();
         assert_eq!(buy_ads.ads.len(), 1);
 
-        // El vendedor toma el anuncio de compra adjuntando 10 RSK.
+        // El vendedor toma el anuncio de compra adjuntando 10 REESK.
         h.exec(
             &seller,
-            &coin_rsk(10),
+            &coin_reesk(10),
             ExecuteMsg::TakeBuyAd {
                 ad_id: 1,
                 payment_method: "mp".into(),
@@ -484,7 +484,7 @@ mod tests {
         assert!(matches!(
             h.exec(
                 &seller,
-                &coin_rsk(10),
+                &coin_reesk(10),
                 ExecuteMsg::TakeBuyAd {
                     ad_id: 1,
                     payment_method: "mp".into(),
@@ -527,7 +527,7 @@ mod tests {
         )
         .unwrap();
 
-        // 60% comprador (6 RSK brutos -> 5.9 RSK netos + 0.1 RSK fee), 40% vendedor (4 RSK sin fee).
+        // 60% comprador (6 REESK brutos -> 5.9 REESK netos + 0.1 REESK fee), 40% vendedor (4 REESK sin fee).
         let payouts = h
             .exec(
                 &arbiter,
@@ -541,9 +541,9 @@ mod tests {
         assert_eq!(
             payouts,
             vec![
-                (seller.to_string(), 4 * ONE_RSK),
-                (buyer.to_string(), 6 * ONE_RSK - FEE_RSK_TENTH),
-                (treasury.to_string(), FEE_RSK_TENTH),
+                (seller.to_string(), 4 * ONE_REESK),
+                (buyer.to_string(), 6 * ONE_REESK - FEE_REESK_TENTH),
+                (treasury.to_string(), FEE_REESK_TENTH),
             ]
         );
 

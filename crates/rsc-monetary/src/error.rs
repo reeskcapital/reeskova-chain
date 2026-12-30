@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-/// Fallo de reglas monetarias. Ninguno crea RSK por encima del supply máximo.
+/// Fallo de reglas monetarias. Ninguno crea REESK por encima del supply máximo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum MonetaryError {
     /// Cantidad cero donde se exige positiva.

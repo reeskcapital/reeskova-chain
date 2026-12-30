@@ -19,7 +19,7 @@ pub mod transaction;
 
 pub use ledger::{Ledger, LedgerEntry, LedgerError, LedgerRoot};
 pub use transaction::{
-    is_block_note, is_social_envelope, is_wallet_name_envelope, Transaction, TransactionError,
+    is_block_note, is_payout_note, is_social_envelope, is_wallet_name_envelope, PAYOUT_NOTE_PREFIX, Transaction, TransactionError,
     TransactionId, TransactionPayload, AMM_INSTRUCTION_MAX_LEN, SOCIAL_ENVELOPE_PREFIX,
     TRANSACTION_VERSION_V1, TRANSACTION_VERSION_V2, WALLET_NAME_PREFIX,
 };

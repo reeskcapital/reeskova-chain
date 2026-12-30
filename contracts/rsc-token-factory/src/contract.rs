@@ -14,7 +14,7 @@ use crate::state::{
     token_by_address, token_by_symbol, Config, TokenRecord,
 };
 
-pub const NATIVE_DENOM: &str = "arsk";
+pub const NATIVE_DENOM: &str = "areesk";
 pub const REPLY_CREATE: u64 = 1;
 pub const DEFAULT_PAGE_LIMIT: u32 = 25;
 pub const MAX_PAGE_LIMIT: u32 = 50;

@@ -13,7 +13,7 @@ use crate::state::{
     load_config, load_counters, load_quota, load_sell_ad, load_stats, load_trade,
     open_buy_ad_prefix, open_sell_ad_prefix, save_buy_ad, save_config, save_counters, save_quota,
     save_sell_ad, save_stats, save_trade, scan_ids_desc, seller_sell_ad_prefix, AdKind, BuyAd,
-    Config, SellAd, Trade, TradeStatus, ARSK_SCALE, BPS_DENOMINATOR, DEFAULT_PAGE_LIMIT,
+    Config, SellAd, Trade, TradeStatus, AREESK_SCALE, BPS_DENOMINATOR, DEFAULT_PAGE_LIMIT,
     MAX_PAGE_LIMIT, NATIVE_DENOM, ROLE_BUYER, ROLE_SELLER,
 };
 
@@ -347,7 +347,7 @@ fn exec_create_sell_ad(
     let cfg = load_config(deps.storage)?;
     ensure_not_paused(&cfg)?;
 
-    let funded = must_pay_arsk(&info)?;
+    let funded = must_pay_areesk(&info)?;
     let seller_enc_pubkey = normalize_enc_pubkey(&seller_enc_pubkey)?;
     let fiat_currency = normalize_fiat(&fiat_currency)?;
     if unit_price_minor == 0 {
@@ -464,7 +464,7 @@ fn exec_top_up_sell_ad(
 ) -> Result<Response, EscrowError> {
     let cfg = load_config(deps.storage)?;
     ensure_not_paused(&cfg)?;
-    let added = must_pay_arsk(&info)?;
+    let added = must_pay_areesk(&info)?;
 
     let mut ad = load_sell_ad(deps.storage, ad_id)?.ok_or(EscrowError::AdNotFound)?;
     if ad.seller != info.sender {
@@ -527,7 +527,7 @@ fn exec_withdraw_sell_ad(
     save_counters(deps.storage, &counters)?;
 
     Ok(Response::new()
-        .add_message(send_arsk(&ad.seller, amount))
+        .add_message(send_areesk(&ad.seller, amount))
         .add_event(
             Event::new("p2p_sell_ad_withdrawn")
                 .add_attribute("ad_id", ad_id.to_string())
@@ -567,7 +567,7 @@ fn exec_close_sell_ad(
             .checked_sub(refund)
             .map_err(|_| EscrowError::Overflow)?;
         save_counters(deps.storage, &counters)?;
-        resp = resp.add_message(send_arsk(&ad.seller, refund));
+        resp = resp.add_message(send_areesk(&ad.seller, refund));
     }
 
     Ok(resp.add_event(
@@ -848,7 +848,7 @@ fn exec_take_buy_ad(
     let cfg = load_config(deps.storage)?;
     ensure_not_paused(&cfg)?;
 
-    let amount = must_pay_arsk(&info)?;
+    let amount = must_pay_areesk(&info)?;
     let mut ad = load_buy_ad(deps.storage, ad_id)?.ok_or(EscrowError::AdNotFound)?;
     if !ad.open {
         return Err(EscrowError::AdClosed);
@@ -1018,7 +1018,7 @@ fn exec_release(
     must_be_nonpayable(&info)?;
     let cfg = load_config(deps.storage)?;
     let mut trade = load_trade(deps.storage, trade_id)?.ok_or(EscrowError::TradeNotFound)?;
-    // El RSK sale de custodia solo después de que el comprador marcó el pago
+    // El REESK sale de custodia solo después de que el comprador marcó el pago
     // y el vendedor confirma que lo recibió.
     if trade.status != TradeStatus::Paid {
         return Err(EscrowError::InvalidTradeStatus);
@@ -1050,16 +1050,16 @@ fn exec_release(
 
     let mut seller_stats = load_stats(deps.storage, &trade.seller)?;
     seller_stats.completed_trades += 1;
-    seller_stats.volume_arsk = seller_stats
-        .volume_arsk
+    seller_stats.volume_areesk = seller_stats
+        .volume_areesk
         .checked_add(trade.amount)
         .map_err(|_| EscrowError::Overflow)?;
     save_stats(deps.storage, &trade.seller, &seller_stats)?;
 
     let mut buyer_stats = load_stats(deps.storage, &trade.buyer)?;
     buyer_stats.completed_trades += 1;
-    buyer_stats.volume_arsk = buyer_stats
-        .volume_arsk
+    buyer_stats.volume_areesk = buyer_stats
+        .volume_areesk
         .checked_add(trade.amount)
         .map_err(|_| EscrowError::Overflow)?;
     save_stats(deps.storage, &trade.buyer, &buyer_stats)?;
@@ -1070,10 +1070,10 @@ fn exec_release(
 
     let mut resp = Response::new();
     if !buyer_payout.is_zero() {
-        resp = resp.add_message(send_arsk(&trade.buyer, buyer_payout));
+        resp = resp.add_message(send_areesk(&trade.buyer, buyer_payout));
     }
     if !fee.is_zero() {
-        resp = resp.add_message(send_arsk(&cfg.treasury, fee));
+        resp = resp.add_message(send_areesk(&cfg.treasury, fee));
     }
 
     Ok(resp.add_event(
@@ -1226,8 +1226,8 @@ fn exec_resolve_dispute(
     seller_stats.disputed_trades += 1;
     if !buyer_gross.is_zero() {
         seller_stats.completed_trades += 1;
-        seller_stats.volume_arsk = seller_stats
-            .volume_arsk
+        seller_stats.volume_areesk = seller_stats
+            .volume_areesk
             .checked_add(buyer_gross)
             .map_err(|_| EscrowError::Overflow)?;
     }
@@ -1237,8 +1237,8 @@ fn exec_resolve_dispute(
     buyer_stats.disputed_trades += 1;
     if !buyer_gross.is_zero() {
         buyer_stats.completed_trades += 1;
-        buyer_stats.volume_arsk = buyer_stats
-            .volume_arsk
+        buyer_stats.volume_areesk = buyer_stats
+            .volume_areesk
             .checked_add(buyer_gross)
             .map_err(|_| EscrowError::Overflow)?;
     }
@@ -1254,13 +1254,13 @@ fn exec_resolve_dispute(
 
     let mut resp = Response::new();
     if !seller_amount.is_zero() {
-        resp = resp.add_message(send_arsk(&trade.seller, seller_amount));
+        resp = resp.add_message(send_areesk(&trade.seller, seller_amount));
     }
     if !buyer_payout.is_zero() {
-        resp = resp.add_message(send_arsk(&trade.buyer, buyer_payout));
+        resp = resp.add_message(send_areesk(&trade.buyer, buyer_payout));
     }
     if !fee.is_zero() {
-        resp = resp.add_message(send_arsk(&cfg.treasury, fee));
+        resp = resp.add_message(send_areesk(&cfg.treasury, fee));
     }
 
     Ok(resp.add_event(
@@ -1565,7 +1565,7 @@ fn return_trade_to_seller_or_ad(
                     .checked_add(trade.amount)
                     .map_err(|_| EscrowError::Overflow)?;
             } else {
-                resp = resp.add_message(send_arsk(&trade.seller, trade.amount));
+                resp = resp.add_message(send_areesk(&trade.seller, trade.amount));
             }
             save_sell_ad(deps.storage, &ad)?;
         }
@@ -1579,7 +1579,7 @@ fn return_trade_to_seller_or_ad(
                     save_buy_ad(deps.storage, &ad)?;
                 }
             }
-            resp = resp.add_message(send_arsk(&trade.seller, trade.amount));
+            resp = resp.add_message(send_areesk(&trade.seller, trade.amount));
         }
     }
 
@@ -1615,7 +1615,7 @@ fn decrement_buyer_open_trades(
     Ok(())
 }
 
-fn send_arsk(to: &Addr, amount: Uint128) -> BankMsg {
+fn send_areesk(to: &Addr, amount: Uint128) -> BankMsg {
     BankMsg::Send {
         to_address: to.to_string(),
         amount: vec![Coin::new(amount.u128(), NATIVE_DENOM)],
@@ -1630,7 +1630,7 @@ fn ensure_not_paused(cfg: &Config) -> Result<(), EscrowError> {
     }
 }
 
-fn must_pay_arsk(info: &MessageInfo) -> Result<Uint128, EscrowError> {
+fn must_pay_areesk(info: &MessageInfo) -> Result<Uint128, EscrowError> {
     if info.funds.len() != 1 {
         return Err(EscrowError::InvalidFunds);
     }
@@ -1729,11 +1729,11 @@ fn validate_trade_amount(
     Ok(())
 }
 
-pub fn compute_fiat_minor(amount_arsk: Uint128, unit_price_minor: u64) -> Result<Uint128, EscrowError> {
-    let fiat_256 = Uint256::from(amount_arsk)
+pub fn compute_fiat_minor(amount_areesk: Uint128, unit_price_minor: u64) -> Result<Uint128, EscrowError> {
+    let fiat_256 = Uint256::from(amount_areesk)
         .checked_mul(Uint256::from(unit_price_minor))
         .map_err(|_| EscrowError::Overflow)?
-        .checked_div(Uint256::from(ARSK_SCALE))
+        .checked_div(Uint256::from(AREESK_SCALE))
         .map_err(|_| EscrowError::Overflow)?;
     let fiat = Uint128::try_from(fiat_256).map_err(|_| EscrowError::Overflow)?;
     if fiat.is_zero() {

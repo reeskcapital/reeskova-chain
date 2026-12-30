@@ -8,8 +8,8 @@ use crate::types::{AssetId, FeeBps, LpShares, PoolId};
 use crate::LP_SINK_ACCOUNT;
 use rsc_core::{AccountId, Amount, BlockHeight, Hash};
 
-/// Activo de prueba estilo RSK (sin valor monetario real).
-pub fn asset_rsk() -> AssetId {
+/// Activo de prueba estilo REESK (sin valor monetario real).
+pub fn asset_reesk() -> AssetId {
     AssetId(Hash([0x52; 32])) // 'R'
 }
 
@@ -22,7 +22,7 @@ pub fn account(b: u8) -> AccountId {
     AccountId([b; 32])
 }
 
-/// Mundo AMM listo: pool activo RSK/USDC con liquidez inicial.
+/// Mundo AMM listo: pool activo REESK/USDC con liquidez inicial.
 pub struct Stage7World {
     pub pools: PoolRegistry,
     pub accounting: AmmAccounting,
@@ -39,7 +39,7 @@ impl Stage7World {
     /// Génesis determinista de laboratorio.
     pub fn bootstrap(initial_a: u128, initial_b: u128) -> Self {
         let mut catalog = InMemoryAssetCatalog::new();
-        catalog.register(asset_rsk());
+        catalog.register(asset_reesk());
         catalog.register(asset_usdc());
         let authority = account(0xAA);
         let provider = account(0x10);
@@ -50,13 +50,13 @@ impl Stage7World {
         let mut pools = PoolRegistry::new(PoolPolicy::default());
         let mut accounting = AmmAccounting::new();
         accounting
-            .credit(provider, asset_rsk(), Amount(initial_a.saturating_mul(10)))
+            .credit(provider, asset_reesk(), Amount(initial_a.saturating_mul(10)))
             .unwrap();
         accounting
             .credit(provider, asset_usdc(), Amount(initial_b.saturating_mul(10)))
             .unwrap();
         accounting
-            .credit(trader, asset_rsk(), Amount(initial_a))
+            .credit(trader, asset_reesk(), Amount(initial_a))
             .unwrap();
         accounting
             .credit(trader, asset_usdc(), Amount(initial_b))
@@ -67,7 +67,7 @@ impl Stage7World {
                 &catalog,
                 &(),
                 provider,
-                asset_rsk(),
+                asset_reesk(),
                 asset_usdc(),
                 FeeBps::new(30).unwrap(),
                 BlockHeight(1),

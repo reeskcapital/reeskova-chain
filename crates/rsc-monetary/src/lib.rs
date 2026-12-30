@@ -1,4 +1,4 @@
-//! Política monetaria verificable de RSC Chain — RSK v1.0.
+//! Política monetaria verificable de RSC Chain — REESK v1.0.
 //!
 //! Orden de módulos (política económica):
 //! 1. [`supply`] — Supply Tracker

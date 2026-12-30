@@ -12,7 +12,7 @@ use rsc_storage::{ColumnFamily, DatabaseConfig, RscDatabase, SnapshotManager, Sn
 use std::sync::Arc;
 use tempfile::tempdir;
 
-fn asset_rsk() -> AssetId {
+fn asset_reesk() -> AssetId {
     AssetId(Hash([0x52; 32]))
 }
 fn asset_usdc() -> AssetId {
@@ -40,10 +40,10 @@ fn open_validator(label: &str) -> (tempfile::TempDir, AmmRuntime, PrivateKey, Ac
         .initialize_genesis(&[GenesisAccount::new(owner, 1_000_000)], 1)
         .unwrap();
     let runtime = AmmRuntime::new(db, state);
-    runtime.register_asset(asset_rsk(), 18, "tRSK").unwrap();
+    runtime.register_asset(asset_reesk(), 18, "tREESK").unwrap();
     runtime.register_asset(asset_usdc(), 6, "tUSDC").unwrap();
     runtime
-        .credit_asset(account, asset_rsk(), Amount(5_000_000))
+        .credit_asset(account, asset_reesk(), Amount(5_000_000))
         .unwrap();
     runtime
         .credit_asset(account, asset_usdc(), Amount(5_000_000))
@@ -85,7 +85,7 @@ fn bootstrap_pool(
         account,
         0,
         AmmInstruction::CreatePool {
-            asset_left: asset_rsk(),
+            asset_left: asset_reesk(),
             asset_right: asset_usdc(),
             fee_bps: fee,
         },
@@ -94,7 +94,7 @@ fn bootstrap_pool(
     )
     .unwrap();
     version += 1;
-    let pool_id = PoolIdentity::new(asset_rsk(), asset_usdc(), fee)
+    let pool_id = PoolIdentity::new(asset_reesk(), asset_usdc(), fee)
         .unwrap()
         .pool_id();
     exec(
@@ -142,7 +142,7 @@ fn four_native_validators_same_state_after_identical_txs() {
                 nonce,
                 AmmInstruction::SwapExactInput {
                     pool_id,
-                    token_in: asset_rsk(),
+                    token_in: asset_reesk(),
                     token_out: asset_usdc(),
                     amount_in: Amount(50),
                     min_amount_out: Amount(1),
@@ -178,7 +178,7 @@ fn native_invalid_signature_and_replay_nonce() {
         3,
         &AmmInstruction::SwapExactInput {
             pool_id,
-            token_in: asset_rsk(),
+            token_in: asset_reesk(),
             token_out: asset_usdc(),
             amount_in: Amount(10),
             min_amount_out: Amount(1),
@@ -205,7 +205,7 @@ fn native_invalid_signature_and_replay_nonce() {
         3,
         AmmInstruction::SwapExactInput {
             pool_id,
-            token_in: asset_rsk(),
+            token_in: asset_reesk(),
             token_out: asset_usdc(),
             amount_in: Amount(10),
             min_amount_out: Amount(1),
@@ -224,7 +224,7 @@ fn native_invalid_signature_and_replay_nonce() {
         3,
         AmmInstruction::SwapExactInput {
             pool_id,
-            token_in: asset_rsk(),
+            token_in: asset_reesk(),
             token_out: asset_usdc(),
             amount_in: Amount(11),
             min_amount_out: Amount(1),

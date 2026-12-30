@@ -39,36 +39,36 @@ use thiserror::Error;
 /// Única versión de génesis aceptada por [`Genesis::validate`].
 pub const GENESIS_VERSION_V1: u32 = 1;
 
-/// Unidades mínimas por 1 RSK según Política Monetaria v1.0 (`10^18`).
+/// Unidades mínimas por 1 REESK según Política Monetaria v1.0 (`10^18`).
 ///
 /// Debe coincidir con `rsc_monetary::AMOUNT_SCALE`. Los fixtures de test
 /// pueden usar otra escala; los documentos de red productivos usan esta.
-pub const RSK_AMOUNT_SCALE: u64 = 1_000_000_000_000_000_000;
+pub const REESK_AMOUNT_SCALE: u64 = 1_000_000_000_000_000_000;
 
 /// Fee mínimo de protocolo por defecto en redes alineadas a la política
-/// (0.000001 RSK = `10^12` unidades mínimas). Cero sigue siendo válido.
-pub const RSK_DEFAULT_MINIMUM_FEE: u128 = 1_000_000_000_000;
+/// (0.000001 REESK = `10^12` unidades mínimas). Cero sigue siendo válido.
+pub const REESK_DEFAULT_MINIMUM_FEE: u128 = 1_000_000_000_000;
 
-/// Supply máximo RSK v1.0 en unidades mínimas (`35_999_999 * 10^18`).
-pub const RSK_MAX_SUPPLY: u128 = 35_999_999 * (RSK_AMOUNT_SCALE as u128);
+/// Supply máximo REESK v1.0 en unidades mínimas (`35_999_999 * 10^18`).
+pub const REESK_MAX_SUPPLY: u128 = 35_999_999 * (REESK_AMOUNT_SCALE as u128);
 
 /// Presupuesto minería (`21_599_999 * 10^18`).
-pub const RSK_MINING_BUDGET: u128 = 21_599_999 * (RSK_AMOUNT_SCALE as u128);
+pub const REESK_MINING_BUDGET: u128 = 21_599_999 * (REESK_AMOUNT_SCALE as u128);
 
 /// Presupuesto validadores / staking (`7_200_000 * 10^18`).
-pub const RSK_VALIDATOR_BUDGET: u128 = 7_200_000 * (RSK_AMOUNT_SCALE as u128);
+pub const REESK_VALIDATOR_BUDGET: u128 = 7_200_000 * (REESK_AMOUNT_SCALE as u128);
 
 /// Presupuesto comunidad (`5_400_000 * 10^18`).
-pub const RSK_COMMUNITY_BUDGET: u128 = 5_400_000 * (RSK_AMOUNT_SCALE as u128);
+pub const REESK_COMMUNITY_BUDGET: u128 = 5_400_000 * (REESK_AMOUNT_SCALE as u128);
 
 /// Presupuesto tesorería (`1_800_000 * 10^18`).
-pub const RSK_TREASURY_BUDGET: u128 = 1_800_000 * (RSK_AMOUNT_SCALE as u128);
+pub const REESK_TREASURY_BUDGET: u128 = 1_800_000 * (REESK_AMOUNT_SCALE as u128);
 
 /// Sub-presupuesto holders dentro de validadores (`5_400_000 * 10^18`).
-pub const RSK_HOLDER_REWARDS_BUDGET: u128 = 5_400_000 * (RSK_AMOUNT_SCALE as u128);
+pub const REESK_HOLDER_REWARDS_BUDGET: u128 = 5_400_000 * (REESK_AMOUNT_SCALE as u128);
 
 /// Sub-presupuesto operadores dentro de validadores (`1_800_000 * 10^18`).
-pub const RSK_OPERATOR_REWARDS_BUDGET: u128 = 1_800_000 * (RSK_AMOUNT_SCALE as u128);
+pub const REESK_OPERATOR_REWARDS_BUDGET: u128 = 1_800_000 * (REESK_AMOUNT_SCALE as u128);
 
 /// Prefijo de dominio del documento. No es una variante de `CryptoDomain`:
 /// `rsc-crypto` no define un dominio de génesis. El patrón es el mismo que
@@ -90,11 +90,11 @@ pub const DEVNET_CHAIN_ID: ChainId = ChainId(3);
 
 /// Límites y escala que pertenecen a una red, no al tipo `Amount`.
 ///
-/// `amount_scale` es cuántas unidades mínimas componen 1 RSK. `minimum_fee`
+/// `amount_scale` es cuántas unidades mínimas componen 1 REESK. `minimum_fee`
 /// puede ser cero: v1 registra el valor y no cobra dentro de este crate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkParameters {
-    /// Unidades mínimas por 1 RSK. Tiene que ser mayor que cero.
+    /// Unidades mínimas por 1 REESK. Tiene que ser mayor que cero.
     pub amount_scale: u64,
     /// Máximo de bytes canónicos de un bloque.
     pub max_block_size: u32,
@@ -186,12 +186,12 @@ impl GenesisAllocationCategory {
     /// Techo presupuestario de la categoría en unidades mínimas.
     pub const fn budget(self) -> u128 {
         match self {
-            Self::Mining => RSK_MINING_BUDGET,
-            Self::Validators => RSK_VALIDATOR_BUDGET,
-            Self::Community => RSK_COMMUNITY_BUDGET,
-            Self::Treasury => RSK_TREASURY_BUDGET,
-            Self::HolderRewards => RSK_HOLDER_REWARDS_BUDGET,
-            Self::OperatorRewards => RSK_OPERATOR_REWARDS_BUDGET,
+            Self::Mining => REESK_MINING_BUDGET,
+            Self::Validators => REESK_VALIDATOR_BUDGET,
+            Self::Community => REESK_COMMUNITY_BUDGET,
+            Self::Treasury => REESK_TREASURY_BUDGET,
+            Self::HolderRewards => REESK_HOLDER_REWARDS_BUDGET,
+            Self::OperatorRewards => REESK_OPERATOR_REWARDS_BUDGET,
         }
     }
 }
@@ -390,11 +390,11 @@ pub enum GenesisError {
 }
 
 impl NetworkParameters {
-    /// Parámetros de red alineados a la Política Monetaria RSK v1.0.
+    /// Parámetros de red alineados a la Política Monetaria REESK v1.0.
     ///
     /// `amount_scale = 10^18`. El resto de límites de consenso los aporta el
     /// operador; este helper fija la escala monetaria y un fee mínimo por defecto.
-    pub fn rsk_policy_v1(
+    pub fn reesk_policy_v1(
         max_block_size: u32,
         max_transactions_per_block: u32,
         max_transaction_bytes: u32,
@@ -406,11 +406,11 @@ impl NetworkParameters {
         consensus_randomness_seed: Hash,
     ) -> Self {
         Self {
-            amount_scale: RSK_AMOUNT_SCALE,
+            amount_scale: REESK_AMOUNT_SCALE,
             max_block_size,
             max_transactions_per_block,
             max_transaction_bytes,
-            minimum_fee: RSK_DEFAULT_MINIMUM_FEE,
+            minimum_fee: REESK_DEFAULT_MINIMUM_FEE,
             committee_size,
             epoch_length,
             min_validator_weight,
@@ -775,7 +775,7 @@ const DOMAIN_PAY_ASSET: &[u8] = b"RSC-ASSETS-PAY/V1\0";
 
 /// Monedas que el nodo registra al arrancar para Reeskova Pay: símbolo y decimales.
 ///
-/// El USDT y el RSK ya existen con su propio identificador (`usdt_asset_id`,
+/// El USDT y el REESK ya existen con su propio identificador (`usdt_asset_id`,
 /// `typed_native_asset_id`). Estas son las demás: reales, dólares, USDC y BTC.
 pub const PAY_ASSETS: [(&str, u8); 4] = [("BRL", 2), ("USD", 2), ("USDC", 6), ("BTC", 8)];
 
@@ -870,11 +870,11 @@ fn validate_allocation_budgets(accounts: &[GenesisAccount]) -> Result<(), Genesi
         }
     }
 
-    if mining > RSK_MINING_BUDGET
-        || community > RSK_COMMUNITY_BUDGET
-        || treasury > RSK_TREASURY_BUDGET
-        || holders > RSK_HOLDER_REWARDS_BUDGET
-        || operators > RSK_OPERATOR_REWARDS_BUDGET
+    if mining > REESK_MINING_BUDGET
+        || community > REESK_COMMUNITY_BUDGET
+        || treasury > REESK_TREASURY_BUDGET
+        || holders > REESK_HOLDER_REWARDS_BUDGET
+        || operators > REESK_OPERATOR_REWARDS_BUDGET
     {
         return Err(GenesisError::AllocationBudgetExceeded);
     }
@@ -883,7 +883,7 @@ fn validate_allocation_budgets(accounts: &[GenesisAccount]) -> Result<(), Genesi
         .checked_add(holders)
         .and_then(|v| v.checked_add(operators))
         .ok_or(GenesisError::AllocationBudgetExceeded)?;
-    if validator_total > RSK_VALIDATOR_BUDGET {
+    if validator_total > REESK_VALIDATOR_BUDGET {
         return Err(GenesisError::AllocationBudgetExceeded);
     }
     let issued = mining
@@ -891,7 +891,7 @@ fn validate_allocation_budgets(accounts: &[GenesisAccount]) -> Result<(), Genesi
         .and_then(|v| v.checked_add(community))
         .and_then(|v| v.checked_add(treasury))
         .ok_or(GenesisError::AllocationBudgetExceeded)?;
-    if issued > RSK_MAX_SUPPLY {
+    if issued > REESK_MAX_SUPPLY {
         return Err(GenesisError::AllocationBudgetExceeded);
     }
     Ok(())
@@ -1052,8 +1052,8 @@ mod tests {
     }
 
     #[test]
-    fn rsk_policy_v1_uses_18_decimal_scale() {
-        let parameters = NetworkParameters::rsk_policy_v1(
+    fn reesk_policy_v1_uses_18_decimal_scale() {
+        let parameters = NetworkParameters::reesk_policy_v1(
             1_048_576,
             1_000,
             128 * 1024,
@@ -1064,15 +1064,15 @@ mod tests {
             3,
             Hash([0x5A; 32]),
         );
-        assert_eq!(parameters.amount_scale, RSK_AMOUNT_SCALE);
-        assert_eq!(parameters.minimum_fee, RSK_DEFAULT_MINIMUM_FEE);
+        assert_eq!(parameters.amount_scale, REESK_AMOUNT_SCALE);
+        assert_eq!(parameters.minimum_fee, REESK_DEFAULT_MINIMUM_FEE);
         assert_eq!(parameters.check(), Ok(()));
-        assert_eq!(u128::from(RSK_AMOUNT_SCALE), 1_000_000_000_000_000_000);
+        assert_eq!(u128::from(REESK_AMOUNT_SCALE), 1_000_000_000_000_000_000);
     }
 
     #[test]
     fn allocation_budget_is_enforced_and_enters_hash() {
-        let mut over = account(0x01, 0x11, RSK_TREASURY_BUDGET + 1);
+        let mut over = account(0x01, 0x11, REESK_TREASURY_BUDGET + 1);
         over.allocation = GenesisAllocationCategory::Treasury;
         let genesis = document(
             GENESIS_VERSION_V1,
@@ -1732,7 +1732,7 @@ mod tests {
     fn sample_with_amm() -> Genesis {
         let mut genesis = sample();
         genesis.amm_assets = vec![
-            amm_asset(0xaa, 18, "tRSK"),
+            amm_asset(0xaa, 18, "tREESK"),
             amm_asset(0xbb, 6, "tUSDC"),
         ];
         genesis.amm_balances = vec![
@@ -1823,7 +1823,7 @@ mod tests {
         listed.amm_assets = vec![GenesisAmmAsset {
             asset_id: typed_native_asset_id(),
             decimals: 18,
-            symbol: "RSK".into(),
+            symbol: "REESK".into(),
         }];
         assert_eq!(listed.validate(), Err(GenesisError::InvalidAmmAsset));
 
@@ -1854,7 +1854,7 @@ mod tests {
         genesis.amm_balances = vec![GenesisAmmBalance {
             account_id: AccountId([0x01; 32]),
             asset_id: Hash([0xaa; 32]),
-            amount: RSK_MAX_SUPPLY.saturating_mul(2),
+            amount: REESK_MAX_SUPPLY.saturating_mul(2),
         }];
         assert_eq!(genesis.validate(), Ok(()));
     }

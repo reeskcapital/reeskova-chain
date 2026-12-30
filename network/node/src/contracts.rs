@@ -269,6 +269,7 @@ pub(crate) fn commit_ready_contract(
         return Err("transición distinta".into());
     }
     block.header.state_root = Hash(*commitment.new_root().as_bytes());
+    super::keeper::attach_payouts(store, &mut batch, &mut block)?;
     block.header.transactions_root = block.compute_transaction_root();
     let encoded = encode_block(&block).map_err(|err| err.to_string())?;
     validate_block(
@@ -808,7 +809,7 @@ mod tests {
     fn sample_wasm(recipient: &AccountId) -> Vec<u8> {
         let ok = r#"{"ok":{"messages":[],"attributes":[{"key":"step","value":"stored"}],"events":[],"data":"cG9uZw=="}}"#;
         let send = format!(
-            r#"{{"ok":{{"messages":[{{"id":0,"payload":"","msg":{{"bank":{{"send":{{"to_address":"{}","amount":[{{"denom":"arsk","amount":"25"}}]}}}}}},"gas_limit":null,"reply_on":"never"}}],"attributes":[{{"key":"paid","value":"25"}}],"events":[],"data":"cGFpZA=="}}}}"#,
+            r#"{{"ok":{{"messages":[{{"id":0,"payload":"","msg":{{"bank":{{"send":{{"to_address":"{}","amount":[{{"denom":"areesk","amount":"25"}}]}}}}}},"gas_limit":null,"reply_on":"never"}}],"attributes":[{{"key":"paid","value":"25"}}],"events":[],"data":"cGFpZA=="}}}}"#,
             format_address(&recipient.0)
         );
         let query = r#"{"ok":"eyJzdGF0dXMiOiJyZWFkeSJ9"}"#;
@@ -997,7 +998,7 @@ mod tests {
             serde_json::json!(format_address(&alice.0))
         );
 
-        // 3) Instantiate con 100 arsk de fondos sella bloque 2 y crea el contrato 1.
+        // 3) Instantiate con 100 areesk de fondos sella bloque 2 y crea el contrato 1.
         let inst_call = ContractCall {
             gas_limit: 2_000_000,
             kind: ContractCallKind::Instantiate {
@@ -1025,7 +1026,7 @@ mod tests {
         assert_eq!(info["label"], serde_json::json!("vault-v1"));
         assert_eq!(info["created_height"], serde_json::json!(2));
 
-        // 4) Execute actualiza storage y envía 25 arsk del contrato a Bob (bloque 3).
+        // 4) Execute actualiza storage y envía 25 areesk del contrato a Bob (bloque 3).
         let exec_call = ContractCall {
             gas_limit: 2_000_000,
             kind: ContractCallKind::Execute {

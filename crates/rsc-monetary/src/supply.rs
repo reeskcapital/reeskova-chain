@@ -1,4 +1,4 @@
-//! Supply Tracker — contabilidad verificable del supply RSK.
+//! Supply Tracker — contabilidad verificable del supply REESK.
 //!
 //! Distingue: máximo, emitido, circulante, bloqueado y quemado.
 //! Regla: `emitted == circulating + locked + burned` (sobre unidades emitidas).

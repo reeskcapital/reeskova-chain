@@ -612,6 +612,69 @@ impl State {
         Ok(())
     }
 
+    /// Cuentas y registros de datos tal como están guardados.
+    ///
+    /// Cada par es la clave física y su valor. Los nodos del árbol no salen:
+    /// quien recibe la copia los reconstruye y comprueba la raíz.
+    pub fn export_records(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StateError> {
+        let _guard = self.lock()?;
+        let mut rows = db_scan(&self.db, ACCOUNT_NAMESPACE)?;
+        rows.extend(db_scan(&self.db, DATA_NAMESPACE)?);
+        Ok(rows)
+    }
+
+    /// Reemplaza el estado por una copia cuya raíz reconstruida es `expected`.
+    ///
+    /// Solo programa escrituras en `batch`. Si la copia está mal formada o su
+    /// raíz no coincide, `batch` queda como estaba.
+    pub fn stage_import(
+        &self,
+        batch: &mut StorageBatch,
+        rows: &[(Vec<u8>, Vec<u8>)],
+        expected: [u8; 32],
+        version: u64,
+    ) -> Result<(), StateError> {
+        let _guard = self.lock()?;
+        let mut accounts = BTreeMap::new();
+        let mut records = Vec::new();
+        let mut data = BTreeMap::new();
+        for (key, value) in rows {
+            if let Some(raw) = key.strip_prefix(ACCOUNT_NAMESPACE) {
+                let id = AccountId::from_bytes(raw)?;
+                let account = Account::from_bytes(value)?;
+                if account.account_id() != id || accounts.insert(id, account).is_some() {
+                    return Err(StateError::InvalidAccount);
+                }
+            } else if let Some(raw) = key.strip_prefix(DATA_NAMESPACE) {
+                if raw.len() < 32 {
+                    return Err(StateError::Serialization);
+                }
+                let mut space = [0u8; 32];
+                space.copy_from_slice(&raw[..32]);
+                let record_key = raw[32..].to_vec();
+                validate_data_record(&record_key, Some(value))?;
+                if data.insert(key.clone(), Some(value.clone())).is_some() {
+                    return Err(StateError::InvalidData);
+                }
+                records.push((space, record_key, value.clone()));
+            } else {
+                return Err(StateError::Serialization);
+            }
+        }
+        let (nodes, root) = build_tree(&accounts, &records)?;
+        if root != expected {
+            return Err(StateError::StateRootMismatch);
+        }
+        for namespace in [ACCOUNT_NAMESPACE, DATA_NAMESPACE, SMT_NAMESPACE] {
+            for (key, _) in db_scan(&self.db, namespace)? {
+                batch.delete(STATE_CF, &key);
+            }
+        }
+        fill_state_batch(batch, &accounts, &data, &nodes);
+        put_meta(batch, &root, version, true);
+        Ok(())
+    }
+
     /// Captura raíz, versión y bytes de cuenta de forma coherente.
     pub fn snapshot(&self) -> Result<StateSnapshot<'_>, StateError> {
         let storage = self.db.read_snapshot();

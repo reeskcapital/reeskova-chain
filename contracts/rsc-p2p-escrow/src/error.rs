@@ -36,7 +36,7 @@ pub enum EscrowError {
     #[error("reference or reason exceeds maximum length")]
     NoteTooLong,
 
-    #[error("unexpected funds attached: expected exact arsk coin or none")]
+    #[error("unexpected funds attached: expected exact areesk coin or none")]
     InvalidFunds,
 
     #[error("amount out of bounds")]

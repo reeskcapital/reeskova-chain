@@ -1,6 +1,6 @@
 //! Prueba de integración real: compila/carga `rsc_p2p_escrow.wasm` dentro de
 //! `ContractEngine` (Wasmer singlepass + `rsc-state` SMT + RocksDB) y verifica
-//! el ciclo completo de venta P2P con comisión fija en RSK.
+//! el ciclo completo de venta P2P con comisión fija en REESK.
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -18,8 +18,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const ONE_RSK: u128 = 1_000_000_000_000_000_000;
-const FIXED_FEE: u128 = ONE_RSK / 10; // 0.1 RSK
+const ONE_REESK: u128 = 1_000_000_000_000_000_000;
+const FIXED_FEE: u128 = ONE_REESK / 10; // 0.1 REESK
 const MIN_FEE: u128 = 1_000;
 
 fn owner(byte: u8) -> KeyId {
@@ -84,11 +84,11 @@ impl LiveChain {
         state
             .initialize_genesis(
                 &[
-                    GenesisAccount::new(owner(1), 10_000 * ONE_RSK), // admin
-                    GenesisAccount::new(owner(2), 1_000 * ONE_RSK),  // arbiter
+                    GenesisAccount::new(owner(1), 10_000 * ONE_REESK), // admin
+                    GenesisAccount::new(owner(2), 1_000 * ONE_REESK),  // arbiter
                     GenesisAccount::new(owner(3), 0),                // treasury (saldo inicial 0)
-                    GenesisAccount::new(owner(4), 5_000 * ONE_RSK),  // seller
-                    GenesisAccount::new(owner(5), 500 * ONE_RSK),    // buyer
+                    GenesisAccount::new(owner(4), 5_000 * ONE_REESK),  // seller
+                    GenesisAccount::new(owner(5), 500 * ONE_REESK),    // buyer
                     GenesisAccount::new(owner(9), 0),                // fee_pool
                 ],
                 1,
@@ -202,15 +202,15 @@ fn full_p2p_escrow_lifecycle_on_real_cosmwasm_vm() {
     assert!(stored.receipt.success, "StoreCode failed: {:?}", stored.receipt.error);
     assert_eq!(stored.receipt.code_id, Some(1));
 
-    // 2. Instantiate con etiqueta canónica `rsc-p2p-escrow` y comisión fija 0.1 RSK
+    // 2. Instantiate con etiqueta canónica `rsc-p2p-escrow` y comisión fija 0.1 REESK
     let init_msg = json!({
         "admin": format_address(chain.admin.as_bytes()),
         "arbiter": format_address(chain.arbiter.as_bytes()),
         "arbiter_enc_pubkey": enc_pk(0xa1),
         "treasury": format_address(chain.treasury.as_bytes()),
         "fixed_fee": FIXED_FEE.to_string(),
-        "min_trade": ONE_RSK.to_string(),
-        "max_trade": (10_000 * ONE_RSK).to_string(),
+        "min_trade": ONE_REESK.to_string(),
+        "max_trade": (10_000 * ONE_REESK).to_string(),
         "payment_window_secs": 1800,
         "dispute_after_secs": 900,
         "max_open_trades_per_buyer": 3,
@@ -237,18 +237,18 @@ fn full_p2p_escrow_lifecycle_on_real_cosmwasm_vm() {
         .expect("contract should be discoverable by label");
     assert_eq!(discovered.address, escrow);
 
-    // 3. Vendedor crea anuncio bloqueando 100 RSK
+    // 3. Vendedor crea anuncio bloqueando 100 REESK
     let ad_out = chain.commit(
         chain.seller,
         1_200_000,
         ContractCallKind::Execute {
             contract: *escrow.as_bytes(),
-            funds: 100 * ONE_RSK,
+            funds: 100 * ONE_REESK,
             msg: serde_json::to_vec(&json!({
                 "create_sell_ad": {
                     "seller_enc_pubkey": enc_pk(0x11),
-                    "min_take": (5 * ONE_RSK).to_string(),
-                    "max_take": (50 * ONE_RSK).to_string(),
+                    "min_take": (5 * ONE_REESK).to_string(),
+                    "max_take": (50 * ONE_REESK).to_string(),
                     "fiat_currency": "BRL",
                     "unit_price_minor": 502,
                     "payment_methods": ["bank", "ted"],
@@ -259,9 +259,9 @@ fn full_p2p_escrow_lifecycle_on_real_cosmwasm_vm() {
         },
     );
     assert!(ad_out.receipt.success, "{:?}", ad_out.receipt.error);
-    assert_eq!(chain.balance(&escrow), 100 * ONE_RSK);
+    assert_eq!(chain.balance(&escrow), 100 * ONE_REESK);
 
-    // 4. Comprador toma 25 RSK
+    // 4. Comprador toma 25 REESK
     let buyer_before = chain.balance(&chain.buyer);
     let take_out = chain.commit(
         chain.buyer,
@@ -272,7 +272,7 @@ fn full_p2p_escrow_lifecycle_on_real_cosmwasm_vm() {
             msg: serde_json::to_vec(&json!({
                 "take_sell_ad": {
                     "ad_id": 1,
-                    "amount": (25 * ONE_RSK).to_string(),
+                    "amount": (25 * ONE_REESK).to_string(),
                     "payment_method": "bank",
                     "buyer_enc_pubkey": enc_pk(0x22)
                 }
@@ -300,7 +300,7 @@ fn full_p2p_escrow_lifecycle_on_real_cosmwasm_vm() {
     );
     assert!(paid_out.receipt.success, "{:?}", paid_out.receipt.error);
 
-    // 6. Vendedor confirma y libera los RSK
+    // 6. Vendedor confirma y libera los REESK
     let rel_out = chain.commit(
         chain.seller,
         1_200_000,
@@ -317,14 +317,14 @@ fn full_p2p_escrow_lifecycle_on_real_cosmwasm_vm() {
 
     // Verificaciones de saldos en `rsc-state` y métricas del contrato
     let buyer_fees = take_out.fee + paid_out.fee;
-    let expected_buyer = buyer_before - buyer_fees + (25 * ONE_RSK - FIXED_FEE);
+    let expected_buyer = buyer_before - buyer_fees + (25 * ONE_REESK - FIXED_FEE);
     assert_eq!(chain.balance(&chain.buyer), expected_buyer);
     assert_eq!(chain.balance(&chain.treasury), FIXED_FEE);
-    assert_eq!(chain.balance(&escrow), 75 * ONE_RSK);
+    assert_eq!(chain.balance(&escrow), 75 * ONE_REESK);
 
     let stats = chain.query(&escrow, json!({ "stats": {} }));
     assert_eq!(stats["open_trades"], 0);
-    assert_eq!(stats["locked_in_ads"], (75 * ONE_RSK).to_string());
-    assert_eq!(stats["total_custody"], (75 * ONE_RSK).to_string());
+    assert_eq!(stats["locked_in_ads"], (75 * ONE_REESK).to_string());
+    assert_eq!(stats["total_custody"], (75 * ONE_REESK).to_string());
     assert_eq!(stats["total_fees_collected"], FIXED_FEE.to_string());
 }

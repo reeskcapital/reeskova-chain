@@ -32,8 +32,8 @@ pub use engine::{
 };
 pub use registry::{CodeInfo, ContractInfo};
 
-/// Denominación de la moneda nativa dentro de los contratos: la unidad mínima de RSK.
-pub const NATIVE_DENOM: &str = "arsk";
+/// Denominación de la moneda nativa dentro de los contratos: la unidad mínima de REESK.
+pub const NATIVE_DENOM: &str = "areesk";
 
 /// Gas CosmWasm por unidad de gas RSC.
 ///

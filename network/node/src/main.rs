@@ -52,6 +52,7 @@ use rsc_storage::{ColumnFamily, DatabaseConfig, RscDatabase, StorageBatch, Stora
 
 mod account_tx;
 mod contracts;
+mod keeper;
 mod mesh;
 mod names;
 mod social;
@@ -157,11 +158,22 @@ fn run() -> Result<(), String> {
         prepare_public_join(&mut config)?;
     }
     let db = Arc::new(open_database(&config).map_err(|err| err.to_string())?);
-    let (state, store) = share_database(db).map_err(|err| err.to_string())?;
+    let (mut state, mut store) = share_database(db).map_err(|err| err.to_string())?;
+    if keeper::enabled() && config.join_public && keeper::is_own_fork(&store, &config.data_dir) {
+        eprintln!("esta base tenía una cadena propia; se aparta y se copia la pública");
+        drop(state);
+        drop(store);
+        keeper::set_aside_fork(&config.data_dir)?;
+        let db = Arc::new(open_database(&config).map_err(|err| err.to_string())?);
+        (state, store) = share_database(db).map_err(|err| err.to_string())?;
+    }
     ensure_tip(&state, &store, &config)?;
+    store.backfill_heights().map_err(|err| err.to_string())?;
     ensure_usdt_pool(&store, &config)?;
     ensure_pay_assets(&store)?;
-    persist_pay_issuer(&store, &config.data_dir)?;
+    if !keeper::enabled() {
+        persist_pay_issuer(&store, &config.data_dir)?;
+    }
     eprintln!("leyendo la cadena");
     rebuild_ledger(&store)?;
     eprintln!("cadena leída");
@@ -342,12 +354,12 @@ fn apply_amm_genesis(db: Arc<RscDatabase>, genesis: &Genesis) -> Result<(), Stri
     Ok(())
 }
 
-/// 1 RSK de inventario contra 1 USDT de colateral. El precio de apertura es 1.
-const COLLATERAL_RSK: u128 = 1_000_000_000_000_000_000;
+/// 1 REESK de inventario contra 1 USDT de colateral. El precio de apertura es 1.
+const COLLATERAL_REESK: u128 = 1_000_000_000_000_000_000;
 /// 1 USDT, con 6 decimales.
 const COLLATERAL_USDT: u128 = 1_000_000;
 
-/// Registra RSK y USDT y abre el pool si todavía no existe.
+/// Registra REESK y USDT y abre el pool si todavía no existe.
 ///
 /// El génesis ya sellado no se reescribe. El colateral USDT vive en el ledger
 /// del swap, no en el saldo nativo de la cuenta.
@@ -361,18 +373,18 @@ fn ensure_usdt_pool(store: &RocksDbChainStore, config: &Config) -> Result<(), St
     let db = store.database();
     let state = State::open(Arc::clone(&db)).map_err(|err| err.to_string())?;
     let runtime = AmmRuntime::new(Arc::clone(&db), state);
-    let rsk = rsc_amm::AssetId(rsc_genesis::typed_native_asset_id());
+    let reesk = rsc_amm::AssetId(rsc_genesis::typed_native_asset_id());
     let usdt = rsc_amm::AssetId(rsc_genesis::usdt_asset_id());
     let fee = rsc_amm::FeeBps::new(rsc_amm::DEFAULT_SWAP_FEE_BPS).map_err(|err| err.to_string())?;
     if runtime
         .load_store()
         .map_err(|err| err.to_string())?
         .pools
-        .pool_exists(rsk, usdt, fee)
+        .pool_exists(reesk, usdt, fee)
     {
         return Ok(());
     }
-    register_swap_asset(&runtime, rsk, 18, "RSK")?;
+    register_swap_asset(&runtime, reesk, 18, "REESK")?;
     register_swap_asset(&runtime, usdt, 6, "USDT")?;
     let mut governors = runtime
         .load_store()
@@ -385,7 +397,7 @@ fn ensure_usdt_pool(store: &RocksDbChainStore, config: &Config) -> Result<(), St
             .map_err(|err| err.to_string())?;
     }
     runtime
-        .credit_asset(account, rsk, rsc_core::Amount(COLLATERAL_RSK))
+        .credit_asset(account, reesk, rsc_core::Amount(COLLATERAL_REESK))
         .map_err(|err| err.to_string())?;
     runtime
         .credit_asset(account, usdt, rsc_core::Amount(COLLATERAL_USDT))
@@ -393,9 +405,9 @@ fn ensure_usdt_pool(store: &RocksDbChainStore, config: &Config) -> Result<(), St
     runtime
         .open_collateral_pool(
             account,
-            rsk,
+            reesk,
             usdt,
-            rsc_core::Amount(COLLATERAL_RSK),
+            rsc_core::Amount(COLLATERAL_REESK),
             rsc_core::Amount(COLLATERAL_USDT),
         )
         .map_err(|err| err.to_string())?;
@@ -732,7 +744,9 @@ fn extension_warning(height: u64, committee: bool) -> Option<&'static str> {
 }
 
 fn note_local_chain(store: &RocksDbChainStore, committee: bool) -> Result<(), String> {
-    if std::env::var("RSC_BLOCK_PRODUCER").ok().as_deref() == Some("1") {
+    if std::env::var("RSC_BLOCK_PRODUCER").ok().as_deref() == Some("1")
+        || std::env::var("RSC_KEEP_NETWORK").ok().as_deref() == Some("1")
+    {
         return Ok(());
     }
     let tip = store
@@ -944,6 +958,7 @@ fn commit_ready_with(
         },
         transactions,
     };
+    keeper::attach_payouts(store, &mut batch, &mut block)?;
     block.header.transactions_root = block.compute_transaction_root();
     let encoded = encode_block(&block).map_err(|err| err.to_string())?;
     validate_block(
@@ -1048,6 +1063,7 @@ fn commit_ready_amm(
         },
         transactions: vec![RawTransaction(raw_transaction.to_vec())],
     };
+    keeper::attach_payouts(store, &mut batch, &mut block)?;
     block.header.transactions_root = block.compute_transaction_root();
     let encoded = encode_block(&block).map_err(|err| err.to_string())?;
     validate_block(
@@ -1231,6 +1247,7 @@ fn commit_created(
             transactions
         },
     };
+    keeper::attach_payouts(store, &mut batch, &mut block)?;
     block.header.transactions_root = block.compute_transaction_root();
     let encoded = encode_block(&block).map_err(|err| err.to_string())?;
     validate_block(
@@ -1554,6 +1571,11 @@ fn block_miners(
 }
 
 fn genesis_timestamp_of(store: &RocksDbChainStore, start: BlockHash) -> Result<u64, String> {
+    if let Ok(Some(genesis)) = store.get_block_by_height(BlockHeight::GENESIS) {
+        if let Ok(Some(block)) = store.get_block(&genesis) {
+            return Ok(block.header.timestamp.0);
+        }
+    }
     let mut hash = start;
     for _ in 0..1_000_000 {
         let block = store
@@ -1572,8 +1594,8 @@ fn genesis_timestamp_of(store: &RocksDbChainStore, start: BlockHash) -> Result<u
 ///
 /// Cobra quien minó un bloque de ese día y sigue ligado: su cuenta es el
 /// `proposer` del bloque y está en el asiento o en `operator.json`. Cada
-/// una de esas personas cobra lo mismo, 0,10 RSK al día hasta 900, y
-/// después una parte de los 90 RSK del día. Un móvil 4/4 son cuatro
+/// una de esas personas cobra lo mismo, 0,10 REESK al día hasta 900, y
+/// después una parte de los 90 REESK del día. Un móvil 4/4 son cuatro
 /// personas. Ligado sin bloque, o bloque sin wallet, no cobra. Sin gente,
 /// el subsidio de ese día no se emite. Lo que no se puede entregar se
 /// queda en la bóveda de seguridad, no en el fee pool.
@@ -1596,7 +1618,12 @@ fn settle_security(
         runtime
             .arm_security(genesis_timestamp_of(store, tip)?)
             .map_err(|err| err.to_string())?;
-        persist_monetary_runtime(store.database().as_ref(), &runtime)?;
+        let bytes = serde_json::to_vec(&runtime).map_err(|err| err.to_string())?;
+        let db = store.database();
+        let mut batch = StorageBatch::new();
+        batch.put(ColumnFamily::Default, MONETARY_RUNTIME_KEY, &bytes);
+        keeper::stage_payout(db.as_ref(), &mut batch, None, Some(&bytes))?;
+        db.write(batch).map_err(|err| err.to_string())?;
     }
     let Some(day) = runtime.open_day(block_timestamp) else {
         return Ok(());
@@ -1649,8 +1676,12 @@ fn settle_security(
         runtime
             .note_security_subsidy(day, 0)
             .map_err(|err| err.to_string())?;
-        persist_monetary_runtime(store.database().as_ref(), &runtime)?;
-        return Ok(());
+        let bytes = serde_json::to_vec(&runtime).map_err(|err| err.to_string())?;
+        let db = store.database();
+        let mut batch = StorageBatch::new();
+        batch.put(ColumnFamily::Default, MONETARY_RUNTIME_KEY, &bytes);
+        keeper::stage_payout(db.as_ref(), &mut batch, None, Some(&bytes))?;
+        return db.write(batch).map_err(|err| err.to_string());
     }
     let credits = rsc_monetary::split_security_pot(pot, &seats);
     let mut payouts = Vec::new();
@@ -1676,6 +1707,13 @@ fn settle_security(
             owner_key_id: vault_key,
         });
     }
+    let paid = keeper::PaidOut {
+        create_vault: !vault_exists,
+        fee_debit: fee_balance,
+        vault_debit: vault_balance,
+        mint,
+        payouts: payouts.clone(),
+    };
     transition.push(StateOperation::PaySecurity {
         fee_pool,
         fee_debit: fee_balance,
@@ -1686,6 +1724,12 @@ fn settle_security(
     });
     let next = version.checked_add(1).ok_or("versión de estado agotada")?;
     let mut batch = StorageBatch::new();
+    keeper::stage_payout(
+        store.database().as_ref(),
+        &mut batch,
+        Some(paid),
+        Some(&runtime_bytes),
+    )?;
     state
         .stage_transition(&mut batch, &transition, next)
         .map_err(|err| err.to_string())?;
@@ -1831,15 +1875,22 @@ fn apply_mobile_payout(
     let root = state.state_root().map_err(|err| err.to_string())?;
     let version = state.version().map_err(|err| err.to_string())?;
     let mut transition = StateTransition::new(root, version);
-    if state
+    let create_vault = state
         .get_account(&vault)
         .map_err(|err| err.to_string())?
-        .is_none()
-    {
+        .is_none();
+    if create_vault {
         transition.push(StateOperation::CreateAccount {
             owner_key_id: vault_key,
         });
     }
+    let paid = keeper::PaidOut {
+        create_vault,
+        fee_debit: 0,
+        vault_debit: 0,
+        mint,
+        payouts: payouts.clone(),
+    };
     transition.push(StateOperation::PaySecurity {
         fee_pool,
         fee_debit: 0,
@@ -1850,6 +1901,7 @@ fn apply_mobile_payout(
     });
     let next = version.checked_add(1).ok_or("versión de estado agotada")?;
     let mut batch = StorageBatch::new();
+    keeper::stage_payout(store.database().as_ref(), &mut batch, Some(paid), None)?;
     state
         .stage_transition(&mut batch, &transition, next)
         .map_err(|err| err.to_string())?;
@@ -1987,6 +2039,8 @@ fn seal_empty_with(
         },
         transactions,
     };
+    let mut batch = StorageBatch::new();
+    keeper::attach_payouts(store, &mut batch, &mut block)?;
     block.header.transactions_root = block.compute_transaction_root();
     let encoded = encode_block(&block).map_err(|err| err.to_string())?;
     validate_block(
@@ -2000,7 +2054,6 @@ fn seal_empty_with(
         },
     )
     .map_err(|err| err.to_string())?;
-    let mut batch = StorageBatch::new();
     let hash = store
         .stage_canonical(&mut batch, &block)
         .map_err(|err| err.to_string())?;
@@ -2298,6 +2351,12 @@ fn extend_linked_chain(
     if proposer == AccountId::ZERO {
         return Ok(());
     }
+    // La liquidación va antes del sello: así viaja dentro del bloque y el
+    // estado queda igual a la raíz del tip.
+    let engine = settlement_engine(store)?;
+    let parent = tip_block(store).map_err(|_| "falta tip")?;
+    let when = next_timestamp(parent.header.timestamp);
+    settle_security(state, store, &engine, when.0, data_dir)?;
     let opening = wallets
         .lock()
         .map_err(|err| err.to_string())?
@@ -2319,16 +2378,7 @@ fn extend_linked_chain(
     } else {
         seal_social(state, store, pool, proposer, social, names)?;
     }
-    let engine = settlement_engine(store)?;
-    let tip = store
-        .get_canonical_tip()
-        .map_err(|err| err.to_string())?
-        .ok_or("falta tip")?;
-    let block = store
-        .get_block(&tip)
-        .map_err(|err| err.to_string())?
-        .ok_or("bloque ausente")?;
-    settle_security(state, store, &engine, block.header.timestamp.0, data_dir)
+    Ok(())
 }
 
 fn next_timestamp(parent: Timestamp) -> Timestamp {
@@ -3384,12 +3434,16 @@ fn serve_rpc(
             queue.push_back(opening);
         }
     }
+    if keeper::enabled() && !committee {
+        mesh.follow_public_chain(Some(Arc::clone(&names)));
+    }
     let server = RpcServer::new(context, rpc_config);
     let data_dir = config.data_dir.clone();
     let registry_flag = config.registry_url.clone();
     let network_id = config.network_id.clone();
     let chain_id = config.chain_id;
     let rpc_public_url = config.rpc_public_url.clone();
+    let rpc_seeds = keeper::remote_seeds(&config.rpc_seeds, config.rpc_public_url.as_deref());
     let announced_genesis = genesis_announcement(config.genesis.as_deref());
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -3431,8 +3485,24 @@ fn serve_rpc(
                 genesis_hash.clone(),
             );
             let produce = std::env::var("RSC_BLOCK_PRODUCER").ok().as_deref() == Some("1");
-            let keep_network = std::env::var("RSC_KEEP_NETWORK").ok().as_deref() == Some("1");
-            let started = std::time::Instant::now();
+            let keep_network = keeper::enabled() && !committee;
+            let public_view = Arc::new(Mutex::new(keeper::PublicView::default()));
+            let mut seal_clock = keeper::SealClock::new();
+            let mut keeper_seal = None;
+            if keep_network {
+                let own = load_or_create_validator_key(&data_dir)
+                    .map(|key| validator_account(&key))
+                    .unwrap_or(AccountId::ZERO);
+                keeper_seal = Some((own, keeper_offset(&data_dir)));
+                tokio::spawn(keeper::watch_public(
+                    Arc::clone(&chain),
+                    Arc::clone(&pool),
+                    Arc::clone(&social),
+                    Arc::clone(&names),
+                    rpc_seeds,
+                    Arc::clone(&public_view),
+                ));
+            }
             let wallets = Arc::clone(&wallets);
             let mut tick =
                 tokio::time::interval(std::time::Duration::from_secs(BLOCK_INTERVAL_SECS));
@@ -3503,10 +3573,35 @@ fn serve_rpc(
                                 eprintln!("recompensa móvil: {err}");
                             }
                         }
-                        if produce
-                            || (keep_network
-                                && keeper_should_seal(&body.store, &data_dir, started.elapsed()))
-                        {
+                        let height_before = tip_block(&body.store)
+                            .map(|block| block.header.height.0)
+                            .unwrap_or(0);
+                        let relieve = match (keeper_seal, tip_block(&body.store)) {
+                            (Some((own, offset)), Ok(tip)) => {
+                                if let Ok(hash) = tip.block_hash() {
+                                    seal_clock.observe(hash);
+                                }
+                                let height = tip.header.height.0;
+                                let public_clear = public_view.lock().is_ok_and(|view| {
+                                    view.checked
+                                        && match view.height {
+                                            Some(public) => public <= height,
+                                            None => mesh.has_sync_peer(),
+                                        }
+                                });
+                                public_clear
+                                    && mesh.ready_to_seal(height)
+                                    && keeper::state_matches_tip(&body)
+                                    && seal_clock.due(
+                                        &tip,
+                                        own != AccountId::ZERO && tip.header.proposer == own,
+                                        offset,
+                                        unix_now(),
+                                    )
+                            }
+                            _ => false,
+                        };
+                        if produce || relieve {
                             if let Err(err) = extend_linked_chain(
                                 &body.state,
                                 &body.store,
@@ -3532,6 +3627,20 @@ fn serve_rpc(
                                     }
                                 }
                             }
+                        }
+                        let height_after = tip_block(&body.store)
+                            .map(|block| block.header.height.0)
+                            .unwrap_or(0);
+                        if height_after > height_before {
+                            if let Ok(block) = tip_block(&body.store) {
+                                if let Ok(bytes) = encode_block(&block) {
+                                    let _ = network.handle().publish(GossipTopic::Blocks, bytes);
+                                }
+                            }
+                        }
+                        drop(body);
+                        if keep_network {
+                            mesh.catch_up(network.handle(), &chain);
                         }
                     }
                 }
@@ -3584,7 +3693,7 @@ fn rpc_block(block: &Block) -> Result<RpcBlock, ServiceError> {
             transactions.push(id);
             continue;
         }
-        if rsc_ledger::is_wallet_name_envelope(&raw.0) {
+        if rsc_ledger::is_wallet_name_envelope(&raw.0) || rsc_ledger::is_payout_note(&raw.0) {
             transactions.push(encode_hex(&rsc_crypto::hash(&raw.0).to_bytes()));
             continue;
         }
@@ -3760,7 +3869,13 @@ impl NodeRpc {
         Ok(ledger
             .registered_assets()
             .map(|(id, meta)| {
-                let symbol = asset_symbol(&meta.symbol);
+                // Cadenas ya iniciadas pueden tener guardado el símbolo anterior.
+                let native = id.0 == rsc_genesis::typed_native_asset_id();
+                let symbol = if native {
+                    rsc_rpc::NATIVE_CURRENCY_SYMBOL.to_string()
+                } else {
+                    asset_symbol(&meta.symbol)
+                };
                 let logo = if symbol == rsc_rpc::NATIVE_CURRENCY_SYMBOL {
                     Some(rsc_rpc::NATIVE_CURRENCY_LOGO.into())
                 } else {
@@ -4381,7 +4496,13 @@ impl NodeService for NodeRpc {
             network_id: self.network_id.clone(),
             chain_id: self.chain_id.to_string(),
             protocol_version: block.header.version.to_string(),
-            sync_status: "synced".into(),
+            sync_status: if keeper::enabled()
+                && (block.header.height.0 == 0 || !keeper::state_matches_tip(&chain))
+            {
+                "syncing".into()
+            } else {
+                "synced".into()
+            },
             latest_height: block.header.height.0,
             latest_block_hash: hash_hex(&hash),
             currency_name: rsc_rpc::NATIVE_CURRENCY_NAME.into(),
@@ -4788,6 +4909,55 @@ impl ChainService for NodeRpc {
         match rpc_block(&block) {
             Ok(block) => ready(block),
             Err(err) => failed(err),
+        }
+    }
+
+    fn raw_block_range(&self, start: u64, end: u64) -> ServiceFut<'_, Vec<String>> {
+        if end < start || end.saturating_sub(start) >= keeper::RANGE_BLOCKS {
+            return failed(ServiceError::InvalidState);
+        }
+        let chain = match self.lock_chain() {
+            Ok(chain) => chain,
+            Err(err) => return failed(err),
+        };
+        let mut blocks = Vec::new();
+        let mut bytes = 0usize;
+        for height in start..=end {
+            let hash = match chain.store.get_block_by_height(BlockHeight(height)) {
+                Ok(Some(hash)) => hash,
+                Ok(None) => break,
+                Err(_) => return failed(ServiceError::Internal),
+            };
+            let block = match chain.store.get_block(&hash) {
+                Ok(Some(block)) => block,
+                Ok(None) => break,
+                Err(_) => return failed(ServiceError::Internal),
+            };
+            let encoded = match encode_block(&block) {
+                Ok(encoded) => encoded,
+                Err(_) => return failed(ServiceError::Internal),
+            };
+            if !blocks.is_empty() && bytes.saturating_add(encoded.len()) > 900_000 {
+                break;
+            }
+            bytes = bytes.saturating_add(encoded.len());
+            blocks.push(encode_hex(&encoded));
+        }
+        if blocks.is_empty() {
+            failed(ServiceError::NotFound)
+        } else {
+            ready(blocks)
+        }
+    }
+
+    fn state_snapshot(&self) -> ServiceFut<'_, String> {
+        let chain = match self.lock_chain() {
+            Ok(chain) => chain,
+            Err(err) => return failed(err),
+        };
+        match keeper::export_snapshot(&chain) {
+            Ok(bytes) => ready(encode_hex(&bytes)),
+            Err(_) => failed(ServiceError::Unavailable),
         }
     }
 
@@ -5211,7 +5381,7 @@ impl NodeRpc {
         for block in &blocks {
             let block_hash = block.block_hash().map_err(|_| ServiceError::Internal)?;
             for raw in &block.transactions {
-                if rsc_ledger::is_wallet_name_envelope(&raw.0) {
+                if rsc_ledger::is_wallet_name_envelope(&raw.0) || rsc_ledger::is_payout_note(&raw.0) {
                     let id = encode_hex(&rsc_crypto::hash(&raw.0).to_bytes());
                     if id == tx_hash {
                         return Ok(RpcTransaction {
@@ -5318,21 +5488,86 @@ fn social_b64(data: &str) -> Result<Vec<u8>, ServiceError> {
     social::bytes_from_b64(data).map_err(map_social)
 }
 
+fn block_ids(block: &Block) -> Result<Vec<rsc_ledger::TransactionId>, String> {
+    let mut ids = Vec::new();
+    for raw in &block.transactions {
+        if rsc_ledger::is_block_note(&raw.0) {
+            continue;
+        }
+        let transaction =
+            Transaction::from_canonical_bytes(&raw.0).map_err(|err| err.to_string())?;
+        ids.push(transaction.id());
+    }
+    Ok(ids)
+}
+
+/// Último ledger calculado por base. Solo se leen los bloques nuevos.
+static LEDGER_CACHE: Mutex<BTreeMap<PathBuf, (BlockHash, u64, Ledger)>> =
+    Mutex::new(BTreeMap::new());
+
 fn rebuild_ledger(store: &RocksDbChainStore) -> Result<Ledger, String> {
-    let blocks = canonical_blocks(store)?;
-    let mut ledger = Ledger::new();
-    for block in &blocks {
-        for raw in &block.transactions {
-            if rsc_ledger::is_block_note(&raw.0) {
-                continue;
+    let tip = store
+        .get_canonical_tip()
+        .map_err(|err| err.to_string())?
+        .ok_or("falta tip")?;
+    let key = store.database().path().to_path_buf();
+    let cached = LEDGER_CACHE
+        .lock()
+        .map_err(|err| err.to_string())?
+        .get(&key)
+        .cloned();
+    let mut fresh = Vec::new();
+    let mut current = tip;
+    let mut base = None;
+    let mut expected: Option<u64> = None;
+    let mut top: Option<u64> = None;
+    loop {
+        if let Some((hash, height, ledger)) = cached.as_ref() {
+            if *hash == current && expected.is_none_or(|want| want == *height) {
+                base = Some(ledger.clone());
+                break;
             }
-            let transaction =
-                Transaction::from_canonical_bytes(&raw.0).map_err(|err| err.to_string())?;
-            ledger
-                .append(transaction.id())
-                .map_err(|err| err.to_string())?;
+        }
+        let block = store
+            .get_block(&current)
+            .map_err(|err| err.to_string())?
+            .ok_or("bloque ausente")?;
+        if block.block_hash().map_err(|err| err.to_string())? != current {
+            return Err("hash de bloque distinto".into());
+        }
+        let height = block.header.height.0;
+        if expected.is_some_and(|want| want != height) {
+            return Err("altura inconsistente".into());
+        }
+        top.get_or_insert(height);
+        let parent = block.header.previous_block_hash;
+        let ids = block_ids(&block)?;
+        if !ids.is_empty() {
+            fresh.push(ids);
+        }
+        if height == 0 {
+            if parent != BlockHash::ZERO {
+                return Err("genesis inconsistente".into());
+            }
+            break;
+        }
+        expected = Some(height - 1);
+        current = parent;
+    }
+    let mut ledger = base.unwrap_or_default();
+    let height = top
+        .or_else(|| cached.as_ref().map(|(_, height, _)| *height))
+        .unwrap_or(0);
+    for ids in fresh.into_iter().rev() {
+        for id in ids {
+            ledger.append(id).map_err(|err| err.to_string())?;
         }
     }
+    let mut cache = LEDGER_CACHE.lock().map_err(|err| err.to_string())?;
+    if cache.len() > 16 && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, (tip, height, ledger.clone()));
     Ok(ledger)
 }
 
@@ -5611,24 +5846,6 @@ fn keeper_data_dir() -> Result<String, String> {
         .into_owned())
 }
 
-fn keeper_should_seal(store: &RocksDbChainStore, data_dir: &str, elapsed: std::time::Duration) -> bool {
-    if elapsed < std::time::Duration::from_secs(60) {
-        return false;
-    }
-    let Ok(Some(tip)) = store.get_canonical_tip() else {
-        return false;
-    };
-    let Ok(Some(block)) = store.get_block(&tip) else {
-        return false;
-    };
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0);
-    let age = now.saturating_sub(block.header.timestamp.0);
-    age >= 12 + keeper_offset(data_dir)
-}
-
 fn keeper_offset(data_dir: &str) -> u64 {
     let label = load_operator(&operator_path(data_dir))
         .ok()
@@ -5766,6 +5983,14 @@ mod tests {
 
     fn no_wallets() -> std::sync::Mutex<VecDeque<super::WalletOpening>> {
         std::sync::Mutex::new(VecDeque::new())
+    }
+
+    fn ledger_transactions(block: &Block) -> usize {
+        block
+            .transactions
+            .iter()
+            .filter(|raw| !rsc_ledger::is_payout_note(&raw.0))
+            .count()
     }
     use rsc_amm::native::AmmRuntime;
     use rsc_chain::{
@@ -6128,7 +6353,7 @@ mod tests {
             rsc_genesis::GenesisAmmAsset {
                 asset_id: asset_a,
                 decimals: 18,
-                symbol: "tRSK".into(),
+                symbol: "tREESK".into(),
             },
             rsc_genesis::GenesisAmmAsset {
                 asset_id: asset_b,
@@ -6219,23 +6444,23 @@ mod tests {
         super::ensure_usdt_pool(&store, &config).unwrap();
         super::ensure_usdt_pool(&store, &config).unwrap();
         let runtime = AmmRuntime::new(Arc::clone(&db), State::open(Arc::clone(&db)).unwrap());
-        let rsk = rsc_amm::AssetId(rsc_genesis::typed_native_asset_id());
+        let reesk = rsc_amm::AssetId(rsc_genesis::typed_native_asset_id());
         let usdt = rsc_amm::AssetId(rsc_genesis::usdt_asset_id());
         let fee = rsc_amm::FeeBps::new(30).unwrap();
         let pool = runtime
             .load_store()
             .unwrap()
             .pools
-            .get_pool_by_pair(rsk, usdt, fee)
+            .get_pool_by_pair(reesk, usdt, fee)
             .unwrap()
             .clone();
         assert_eq!(pool.status, rsc_amm::PoolStatus::Active);
-        let (reserve_rsk, reserve_usdt) = if pool.identity.asset_a == rsk {
+        let (reserve_reesk, reserve_usdt) = if pool.identity.asset_a == reesk {
             (pool.reserves.reserve_a, pool.reserves.reserve_b)
         } else {
             (pool.reserves.reserve_b, pool.reserves.reserve_a)
         };
-        assert_eq!(reserve_rsk.0, super::COLLATERAL_RSK);
+        assert_eq!(reserve_reesk.0, super::COLLATERAL_REESK);
         assert_eq!(reserve_usdt.0, super::COLLATERAL_USDT);
     }
 
@@ -6287,7 +6512,7 @@ mod tests {
             rsc_genesis::GenesisAmmAsset {
                 asset_id: asset_a,
                 decimals: 18,
-                symbol: "tRSK".into(),
+                symbol: "tREESK".into(),
             },
             rsc_genesis::GenesisAmmAsset {
                 asset_id: asset_b,
@@ -6929,6 +7154,72 @@ mod tests {
         forward.append(first.id()).unwrap();
         forward.append(second.id()).unwrap();
         assert_ne!(ledger.root(), forward.root());
+    }
+
+    #[test]
+    fn a_keeper_copies_the_producer_chain_and_recovers_its_state() {
+        let (_pdir, pstate, pstore) = opened();
+        let (_fdir, fstate, fstore) = opened();
+        let (pool, _) = super::open_pool(&fstore).unwrap();
+        let social = super::social::SocialBook::memory();
+        let books = super::keeper::Books {
+            pool: &pool,
+            social: &social,
+            names: None,
+        };
+        let mut follower = super::ChainBody {
+            state: fstate,
+            store: fstore,
+            consensus: None,
+        };
+        let account = super::state_id(derived_account()).unwrap();
+        let proposer = derived_account();
+
+        // Un pago anotado viaja en el bloque y el guardián lo repite.
+        super::apply_mobile_payout(&pstate, &pstore, 7, vec![(account, 7)]).unwrap();
+        super::seal_empty_with(&pstate, &pstore, proposer, &[]).unwrap();
+        let (wallet, _) = rsc_wallet::operator::OperatorProof::create().unwrap();
+        let opening = super::creation_transaction(&wallet).unwrap();
+        super::commit_created(&pstate, &pstore, &opening, proposer, &[]).unwrap();
+        let blocks = super::canonical_blocks(&pstore).unwrap();
+        assert_eq!(
+            super::keeper::follow_blocks(&mut follower, &books, &blocks[1..]).unwrap(),
+            2
+        );
+        assert_eq!(follower.state.state_root().unwrap(), pstate.state_root().unwrap());
+
+        // Un pago histórico sin anotar deja el estado atrás hasta la copia.
+        super::apply_mobile_payout(&pstate, &pstore, 5, vec![(account, 5)]).unwrap();
+        pstore
+            .database()
+            .delete(super::ColumnFamily::Default, b"RSC/KEEPER/V1/PAYOUTS")
+            .unwrap();
+        super::seal_empty_with(&pstate, &pstore, proposer, &[]).unwrap();
+        let producer = super::ChainBody {
+            state: pstate,
+            store: pstore,
+            consensus: None,
+        };
+        let snapshot = super::keeper::export_snapshot(&producer).unwrap();
+        super::seal_empty_with(&producer.state, &producer.store, proposer, &[]).unwrap();
+        let blocks = super::canonical_blocks(&producer.store).unwrap();
+        super::keeper::follow_blocks(&mut follower, &books, &blocks[3..]).unwrap();
+        assert!(!super::keeper::state_matches_tip(&follower));
+        assert!(super::keeper::export_snapshot(&follower).is_err());
+
+        let mut broken = snapshot.clone();
+        // Cabecera: 16 + 8 + 32 + 8, luego cuenta de filas, largo y clave de cuenta.
+        let at = 64 + 4 + 4 + 21 + 32 + 4 + 80;
+        broken[at] ^= 0xff;
+        assert!(super::keeper::import_snapshot(&mut follower, &books, &broken).is_err());
+
+        super::keeper::import_snapshot(&mut follower, &books, &snapshot).unwrap();
+        assert!(super::keeper::state_matches_tip(&follower));
+        follower.state.verify_integrity().unwrap();
+        assert_eq!(
+            follower.store.get_canonical_tip().unwrap(),
+            producer.store.get_canonical_tip().unwrap()
+        );
     }
 
     #[test]
@@ -8230,7 +8521,7 @@ mod tests {
             .get_block(&store.get_canonical_tip().unwrap().unwrap())
             .unwrap()
             .unwrap();
-        assert!(block.transactions.is_empty());
+        assert_eq!(ledger_transactions(&block), 0);
         assert_eq!(block.header.height, BlockHeight(1));
         assert!(block.header.timestamp.0 >= 1_700_000_000);
         let settled_root = state.state_root().unwrap();
@@ -8268,7 +8559,7 @@ mod tests {
             .get_block(&store.get_canonical_tip().unwrap().unwrap())
             .unwrap()
             .unwrap();
-        assert!(later.transactions.is_empty());
+        assert_eq!(ledger_transactions(&later), 0);
         assert_eq!(
             later.header.previous_block_hash,
             block.block_hash().unwrap()
@@ -8336,7 +8627,7 @@ mod tests {
             .get_block(&store.get_canonical_tip().unwrap().unwrap())
             .unwrap()
             .unwrap();
-        assert_eq!(block.transactions.len(), 1);
+        assert_eq!(ledger_transactions(&block), 1);
         assert!(pool.is_empty());
         let sender = state
             .get_account(&derived_account().into())
@@ -8351,7 +8642,7 @@ mod tests {
             .get_block(&store.get_canonical_tip().unwrap().unwrap())
             .unwrap()
             .unwrap();
-        assert!(later.transactions.is_empty());
+        assert_eq!(ledger_transactions(&later), 0);
         assert_eq!(
             state
                 .get_account(&derived_account().into())
@@ -8454,7 +8745,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        assert_eq!(block.transactions.len(), 1);
+        assert_eq!(ledger_transactions(&block), 1);
     }
 
     #[test]

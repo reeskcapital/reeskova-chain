@@ -22,6 +22,8 @@
 //! | `rsc_getRpcEndpoints` | lectura | ninguno | lista de [`RpcEndpoint`] |
 //! | `rsc_getBlock` | lectura | `block_hash` | [`RpcBlock`] |
 //! | `rsc_getBlockByHeight` | lectura | `height` | [`RpcBlock`] |
+//! | `rsc_getRawBlockRange` | lectura | `start`, `end` | bytes canónicos en hex |
+//! | `rsc_getStateSnapshot` | lectura | ninguno | estado del tip en hex |
 //! | `rsc_getTransaction` | lectura | `transaction_hash` | [`RpcTransaction`] |
 //! | `rsc_sendTransaction` | escritura | `signed_transaction` | [`RpcSubmitResult`] |
 //! | `rsc_getAccount` | lectura | `account` | [`RpcAccount`] |
@@ -338,11 +340,11 @@ impl RpcContext {
 }
 
 /// Logo público de la moneda nativa. El archivo lo sirve el mismo host del explorador.
-pub const NATIVE_CURRENCY_LOGO: &str = "rsk-logo.png";
+pub const NATIVE_CURRENCY_LOGO: &str = "reesk-logo.png";
 /// Nombre de la moneda nativa.
 pub const NATIVE_CURRENCY_NAME: &str = "Reeskova";
 /// Símbolo de la moneda nativa.
-pub const NATIVE_CURRENCY_SYMBOL: &str = "RSK";
+pub const NATIVE_CURRENCY_SYMBOL: &str = "REESK";
 /// Decimales de la moneda nativa.
 pub const NATIVE_CURRENCY_DECIMALS: u8 = 18;
 
@@ -750,6 +752,17 @@ pub trait ChainService: Send + Sync {
     fn block_by_hash(&self, block_hash: &str) -> ServiceFut<'_, RpcBlock>;
     fn block_by_height(&self, height: u64) -> ServiceFut<'_, RpcBlock>;
     fn transaction(&self, tx_hash: &str) -> ServiceFut<'_, RpcTransaction>;
+
+    /// Bloques canónicos (`encode_block`) desde `start` hasta `end`, inclusive.
+    /// Un nodo que sigue la cadena los importa tal cual. Default: el servicio no los expone.
+    fn raw_block_range(&self, _start: u64, _end: u64) -> ServiceFut<'_, Vec<String>> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
+
+    /// Estado que corresponde a la raíz del tip. Quien lo recibe comprueba esa raíz.
+    fn state_snapshot(&self) -> ServiceFut<'_, String> {
+        Box::pin(async { Err(ServiceError::Unavailable) })
+    }
 
     /// Transacciones incluidas donde la cuenta envía o recibe, de la más nueva a la más vieja.
     /// `before` es el `seq` que devolvió la página anterior. Default: el nodo no indexa cuentas.

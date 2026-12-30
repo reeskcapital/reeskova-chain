@@ -1,6 +1,6 @@
 //! Prueba de integración real: `rsc_token_factory.wasm` crea un `rsc_token.wasm`
 //! dentro de `ContractEngine` mediante un submensaje con `reply`, lo registra y
-//! cobra la tarifa de creación en RSK.
+//! cobra la tarifa de creación en REESK.
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -18,8 +18,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const ONE_RSK: u128 = 1_000_000_000_000_000_000;
-const CREATION_FEE: u128 = ONE_RSK;
+const ONE_REESK: u128 = 1_000_000_000_000_000_000;
+const CREATION_FEE: u128 = ONE_REESK;
 const MIN_FEE: u128 = 1_000;
 
 fn owner(byte: u8) -> KeyId {
@@ -153,8 +153,8 @@ impl LiveChain {
 #[test]
 fn factory_creates_registers_and_charges_for_a_real_token() {
     let mut chain = LiveChain::new(vec![
-        GenesisAccount::new(owner(1), 10_000 * ONE_RSK),
-        GenesisAccount::new(owner(2), 10 * ONE_RSK),
+        GenesisAccount::new(owner(1), 10_000 * ONE_REESK),
+        GenesisAccount::new(owner(2), 10 * ONE_REESK),
         GenesisAccount::new(owner(3), 0),
     ]);
     let issuer = derive_account_id(&owner(1));
@@ -246,9 +246,9 @@ fn factory_creates_registers_and_charges_for_a_real_token() {
 #[test]
 fn factory_creates_nft_collections_and_regulated_tokens() {
     let mut chain = LiveChain::new(vec![
-        GenesisAccount::new(owner(1), 10_000 * ONE_RSK),
-        GenesisAccount::new(owner(2), 10 * ONE_RSK),
-        GenesisAccount::new(owner(4), 10 * ONE_RSK),
+        GenesisAccount::new(owner(1), 10_000 * ONE_REESK),
+        GenesisAccount::new(owner(2), 10 * ONE_REESK),
+        GenesisAccount::new(owner(4), 10 * ONE_REESK),
     ]);
     let issuer = derive_account_id(&owner(1));
     let investor = derive_account_id(&owner(2));

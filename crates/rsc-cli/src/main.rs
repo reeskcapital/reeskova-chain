@@ -28,7 +28,7 @@ fn funds_arg() -> Arg {
         .long("funds")
         .value_parser(value_parser!(u128))
         .default_value("0")
-        .help("Unidades mínimas (arsk) que pasan al contrato")
+        .help("Unidades mínimas (areesk) que pasan al contrato")
 }
 
 fn wasm_arg() -> Arg {

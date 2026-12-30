@@ -8,8 +8,8 @@ Especificación implementada en el crate `rsc-monetary`.
 
 | Parámetro | Valor |
 | --------- | ----- |
-| Moneda | RSK |
-| Supply máximo | 35.999.999 RSK |
+| Moneda | REESK |
+| Supply máximo | 35.999.999 REESK |
 | Escala | `10^18` unidades mínimas |
 | Quema de fees de protocolo | 30% |
 | Rewards de fees de protocolo | 70% a validadores |
@@ -36,7 +36,7 @@ Especificación implementada en el crate `rsc-monetary`.
 
 ## Reglas inviolables
 
-1. Ninguna emisión por encima de 35.999.999 RSK.
+1. Ninguna emisión por encima de 35.999.999 REESK.
 2. Emisión solo dentro de presupuestos de categoría.
 3. Quemado irreversible.
 4. Staking no crea supply ilimitado.
@@ -46,7 +46,7 @@ Especificación implementada en el crate `rsc-monetary`.
 
 ## Cableado de red (activado)
 
-- `NetworkParameters::rsk_policy_v1` fija `amount_scale = 10^18` y un `minimum_fee` por defecto.
+- `NetworkParameters::reesk_policy_v1` fija `amount_scale = 10^18` y un `minimum_fee` por defecto.
 - Cada `GenesisAccount` declara `allocation` (`mining` / `validators` / `community` / `treasury` / `holder_rewards` / `operator_rewards`).
 - El génesis rechaza sumas por categoría por encima del presupuesto oficial.
 - Al aplicar génesis, el nodo crea el fee pool, atribuye supply por categoría y arranca `MonetaryRuntime`.

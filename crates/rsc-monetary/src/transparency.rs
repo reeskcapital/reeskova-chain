@@ -1,4 +1,4 @@
-//! Dashboard de transparencia monetaria — vista verificable de la economía RSK.
+//! Dashboard de transparencia monetaria — vista verificable de la economía REESK.
 
 use crate::burn::BurnEngine;
 use crate::policy::{
@@ -159,7 +159,7 @@ mod tests {
     fn report_at_genesis_is_zeroed() {
         let sys = MonetarySystem::v1_genesis();
         let report = sys.transparency_report();
-        assert_eq!(report.currency, "RSK");
+        assert_eq!(report.currency, "REESK");
         assert_eq!(report.supply.max_supply, Amount(MAX_SUPPLY));
         assert_eq!(report.supply.emitted, Amount::ZERO);
         assert_eq!(report.supply.burned, Amount::ZERO);

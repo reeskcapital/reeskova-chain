@@ -8,9 +8,9 @@
  *     --signing-key <32-o-64-hex-ed25519> \
  *     [--arbiter <64hex>] \
  *     [--treasury <64hex>] \
- *     [--fixed-fee-rsk 0.1] \
- *     [--min-trade-rsk 1] \
- *     [--max-trade-rsk 50000] \
+ *     [--fixed-fee-reesk 0.1] \
+ *     [--min-trade-reesk 1] \
+ *     [--max-trade-reesk 50000] \
  *     [--payment-window-secs 1800] \
  *     [--dispute-after-secs 900] \
  *     [--wasm contracts/rsc-p2p-escrow/artifacts/rsc_p2p_escrow.wasm]
@@ -21,7 +21,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
-const ARSK_SCALE = 10n ** 18n;
+const AREESK_SCALE = 10n ** 18n;
 const TX_VERSION = 1;
 const PAYLOAD_CONTRACT = 0x04;
 const DOMAIN_TRANSACTION = 1;
@@ -35,13 +35,13 @@ function argValue(flag, fallback = undefined) {
   return fallback;
 }
 
-function parseRskToArsk(text) {
+function parseReeskToAreesk(text) {
   const clean = String(text).trim();
   const match = /^(\d+)(?:\.(\d{1,18}))?$/.exec(clean);
-  if (!match) throw new Error(`Monto RSK inválido: ${text}`);
+  if (!match) throw new Error(`Monto REESK inválido: ${text}`);
   const whole = BigInt(match[1]);
   const frac = BigInt((match[2] ?? '').padEnd(18, '0'));
-  return whole * ARSK_SCALE + frac;
+  return whole * AREESK_SCALE + frac;
 }
 
 function hexToBuf(hex) {
@@ -224,9 +224,9 @@ async function main() {
   const arbiterEncPubkey = hexToBuf(
     argValue('--arbiter-enc-pubkey', signer.pubKey32.toString('hex')),
   ).toString('hex');
-  const fixedFee = parseRskToArsk(argValue('--fixed-fee-rsk', '0.1'));
-  const minTrade = parseRskToArsk(argValue('--min-trade-rsk', '1'));
-  const maxTrade = parseRskToArsk(argValue('--max-trade-rsk', '50000'));
+  const fixedFee = parseReeskToAreesk(argValue('--fixed-fee-reesk', '0.1'));
+  const minTrade = parseReeskToAreesk(argValue('--min-trade-reesk', '1'));
+  const maxTrade = parseReeskToAreesk(argValue('--max-trade-reesk', '50000'));
   const label = argValue('--label', 'rsc-p2p-escrow');
 
   const initMsg = {

@@ -1,6 +1,6 @@
 //! Staking Engine — staking delegado abierto a holders.
 //!
-//! No crea RSK. Solo bloquea/desbloquea supply ya emitido y registra
+//! No crea REESK. Solo bloquea/desbloquea supply ya emitido y registra
 //! delegaciones. Las recompensas las libera `ValidatorRewards` desde
 //! presupuestos existentes.
 
@@ -86,7 +86,7 @@ impl StakingEngine {
         self.validators.get(id).copied().unwrap_or(false)
     }
 
-    /// Deposita y delega RSK circulante hacia un validador.
+    /// Deposita y delega REESK circulante hacia un validador.
     pub fn stake(
         &mut self,
         tracker: &mut SupplyTracker,

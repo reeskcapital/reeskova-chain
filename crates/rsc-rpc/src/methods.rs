@@ -56,6 +56,8 @@ pub async fn dispatch_with_meta(
         "rsc_getRpcEndpoints" => rsc_get_rpc_endpoints(ctx, params).await,
         "rsc_getBlock" => rsc_get_block(ctx, params).await,
         "rsc_getBlockByHeight" => rsc_get_block_by_height(ctx, params).await,
+        "rsc_getRawBlockRange" => rsc_get_raw_block_range(ctx, params).await,
+        "rsc_getStateSnapshot" => rsc_get_state_snapshot(ctx, params).await,
         "rsc_getTransaction" => rsc_get_transaction(ctx, params).await,
         "rsc_getAccountTransactions" => rsc_get_account_transactions(ctx, params).await,
         "rsc_sendTransaction" => rsc_send_transaction(ctx, params).await,
@@ -595,6 +597,41 @@ async fn rsc_get_block_by_height(
         .await
         .map_err(map_service_error)?;
     serde_json::to_value(block).map_err(|_| RpcError::InternalError)
+}
+
+/// `rsc_getRawBlockRange` — lectura. Params: `{ "start": u64, "end": u64 }`.
+/// Devuelve los bytes canónicos en hex, para que otro nodo copie la cadena.
+async fn rsc_get_raw_block_range(
+    ctx: &RpcContext,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    let map = named_params(params)?;
+    reject_unknown_keys(map, &["start", "end"])?;
+    let start = require_u64(map, "start")?;
+    let end = require_u64(map, "end")?;
+    if end < start || end.saturating_sub(start) > 255 {
+        return Err(RpcError::InvalidParams);
+    }
+    let blocks = ctx
+        .chain
+        .raw_block_range(start, end)
+        .await
+        .map_err(map_service_error)?;
+    serde_json::to_value(blocks).map_err(|_| RpcError::InternalError)
+}
+
+/// `rsc_getStateSnapshot` — lectura. Sin params.
+async fn rsc_get_state_snapshot(
+    ctx: &RpcContext,
+    params: Option<&Value>,
+) -> Result<Value, RpcError> {
+    no_params(params)?;
+    let snapshot = ctx
+        .chain
+        .state_snapshot()
+        .await
+        .map_err(map_service_error)?;
+    Ok(Value::String(snapshot))
 }
 
 /// `rsc_getTransaction` — lectura. Params: `{ "transaction_hash": hex }`.
@@ -1203,8 +1240,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(v["node_id"], "node-1");
-        assert_eq!(v["currency_symbol"], "RSK");
-        assert_eq!(v["currency_logo"], "rsk-logo.png");
+        assert_eq!(v["currency_symbol"], "REESK");
+        assert_eq!(v["currency_logo"], "reesk-logo.png");
         assert!(v.get("private_key").is_none());
     }
 

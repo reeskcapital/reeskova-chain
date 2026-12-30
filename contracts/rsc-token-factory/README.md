@@ -15,7 +15,7 @@ wallets, exploradores y el RPC del nodo (`rsc_listTokens`,
   los tres tipos.
 - Metadatos opcionales: descripcion, logo, URI del documento y su SHA-256, que
   prueba que documento respalda el activo tokenizado.
-- Tarifa de creacion opcional en `arsk`, exacta, enviada a una tesoreria.
+- Tarifa de creacion opcional en `areesk`, exacta, enviada a una tesoreria.
 - Inmutable: los `code_id` y la tarifa quedan fijos al desplegarla. Un tipo
   sin `code_id` queda desactivado.
 - El contrato creado no tiene administrador: nadie puede cambiarlo despues.
@@ -30,7 +30,7 @@ cargo run -p rsc-cli -- --key dev.json contract store --wasm contracts/rsc-token
 cargo run -p rsc-cli -- --key dev.json contract store --wasm contracts/rsc-nft/artifacts/rsc_nft.wasm
 cargo run -p rsc-cli -- --key dev.json contract store --wasm contracts/rsc-rwa-token/artifacts/rsc_rwa_token.wasm
 
-# 2. Despliega la fabrica apuntando a esos code_id (tarifa: 1 RSK)
+# 2. Despliega la fabrica apuntando a esos code_id (tarifa: 1 REESK)
 cargo run -p rsc-cli -- --key dev.json contract deploy `
   --wasm contracts/rsc-token-factory/artifacts/rsc_token_factory.wasm --label rsc-token-factory `
   --msg '{"token_code_id":<TOKEN>,"nft_code_id":<NFT>,"rwa_code_id":<RWA>,
@@ -52,7 +52,7 @@ con los mismos artefactos.
 
 ## Crear activos
 
-Adjunta exactamente la tarifa (`--funds`, en `arsk`):
+Adjunta exactamente la tarifa (`--funds`, en `areesk`):
 
 ```powershell
 # Fungible

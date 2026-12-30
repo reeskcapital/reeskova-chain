@@ -1,6 +1,6 @@
 //! Stage 7 — adversarial / seguridad de transacciones del motor AMM.
 
-use super::stage7_harness::{asset_rsk, asset_usdc, Stage7World};
+use super::stage7_harness::{asset_reesk, asset_usdc, Stage7World};
 use crate::liquidity::{AddLiquidityParams, LiquidityEngine, RemoveLiquidityParams};
 use crate::pool::PoolIdentity;
 use crate::swap::{ExactInputSwap, ExactOutputSwap, SwapEngine};
@@ -20,7 +20,7 @@ fn replay_same_op_id_rejected() {
         ExactInputSwap {
             pool_id: w.pool_id,
             trader: w.trader,
-            token_in: asset_rsk(),
+            token_in: asset_reesk(),
             token_out: asset_usdc(),
             amount_in: Amount(100),
             min_amount_out: Amount(1),
@@ -37,7 +37,7 @@ fn replay_same_op_id_rejected() {
         ExactInputSwap {
             pool_id: w.pool_id,
             trader: w.trader,
-            token_in: asset_rsk(),
+            token_in: asset_reesk(),
             token_out: asset_usdc(),
             amount_in: Amount(100),
             min_amount_out: Amount(1),
@@ -61,7 +61,7 @@ fn slippage_and_deadline_and_paused() {
         ExactInputSwap {
             pool_id: w.pool_id,
             trader: w.trader,
-            token_in: asset_rsk(),
+            token_in: asset_reesk(),
             token_out: asset_usdc(),
             amount_in: Amount(1_000),
             min_amount_out: Amount(u128::MAX),
@@ -80,7 +80,7 @@ fn slippage_and_deadline_and_paused() {
         ExactInputSwap {
             pool_id: w.pool_id,
             trader: w.trader,
-            token_in: asset_rsk(),
+            token_in: asset_reesk(),
             token_out: asset_usdc(),
             amount_in: Amount(10),
             min_amount_out: Amount(1),
@@ -102,7 +102,7 @@ fn slippage_and_deadline_and_paused() {
         ExactInputSwap {
             pool_id: w.pool_id,
             trader: w.trader,
-            token_in: asset_rsk(),
+            token_in: asset_reesk(),
             token_out: asset_usdc(),
             amount_in: Amount(10),
             min_amount_out: Amount(1),
@@ -120,10 +120,10 @@ fn slippage_and_deadline_and_paused() {
 fn duplicate_pool_and_reversed_pair_same_id() {
     let mut w = Stage7World::bootstrap(50_000, 50_000);
     let fee = FeeBps::new(30).unwrap();
-    let id1 = PoolIdentity::new(asset_rsk(), asset_usdc(), fee)
+    let id1 = PoolIdentity::new(asset_reesk(), asset_usdc(), fee)
         .unwrap()
         .pool_id();
-    let id2 = PoolIdentity::new(asset_usdc(), asset_rsk(), fee)
+    let id2 = PoolIdentity::new(asset_usdc(), asset_reesk(), fee)
         .unwrap()
         .pool_id();
     assert_eq!(id1, id2);
@@ -135,7 +135,7 @@ fn duplicate_pool_and_reversed_pair_same_id() {
             &(),
             w.provider,
             asset_usdc(),
-            asset_rsk(),
+            asset_reesk(),
             fee,
             BlockHeight(9),
         )
@@ -154,7 +154,7 @@ fn insufficient_balance_and_reserve_exhaustion_rollback() {
         ExactInputSwap {
             pool_id: w.pool_id,
             trader: w.trader,
-            token_in: asset_rsk(),
+            token_in: asset_reesk(),
             token_out: asset_usdc(),
             amount_in: Amount(u128::MAX / 4),
             min_amount_out: Amount(1),
@@ -236,7 +236,7 @@ fn exact_output_max_in_and_competing_swaps() {
         ExactOutputSwap {
             pool_id: w.pool_id,
             trader: w.trader,
-            token_in: asset_rsk(),
+            token_in: asset_reesk(),
             token_out: asset_usdc(),
             amount_out: Amount(50),
             max_amount_in: Amount(10_000),
@@ -255,7 +255,7 @@ fn exact_output_max_in_and_competing_swaps() {
             pool_id: w.pool_id,
             trader: w.trader,
             token_in: asset_usdc(),
-            token_out: asset_rsk(),
+            token_out: asset_reesk(),
             amount_in: Amount(40),
             min_amount_out: Amount(1),
             deadline: None,
@@ -279,14 +279,14 @@ fn repeated_full_cycle_withdraw_after_swaps() {
                 pool_id: w.pool_id,
                 trader: w.trader,
                 token_in: if i % 2 == 0 {
-                    asset_rsk()
+                    asset_reesk()
                 } else {
                     asset_usdc()
                 },
                 token_out: if i % 2 == 0 {
                     asset_usdc()
                 } else {
-                    asset_rsk()
+                    asset_reesk()
                 },
                 amount_in: Amount(25),
                 min_amount_out: Amount(1),

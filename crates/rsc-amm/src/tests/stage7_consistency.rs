@@ -1,6 +1,6 @@
 //! Stage 7 — consistencia multi-réplica del motor (mismo input → mismo estado).
 
-use super::stage7_harness::{asset_rsk, asset_usdc, Stage7World};
+use super::stage7_harness::{asset_reesk, asset_usdc, Stage7World};
 use crate::swap::{ExactInputSwap, SwapEngine};
 use rsc_core::{Amount, BlockHeight, Hash};
 
@@ -15,14 +15,14 @@ fn run_scenario(seed: u8) -> Vec<u8> {
                 pool_id: w.pool_id,
                 trader: w.trader,
                 token_in: if (i ^ seed) % 2 == 0 {
-                    asset_rsk()
+                    asset_reesk()
                 } else {
                     asset_usdc()
                 },
                 token_out: if (i ^ seed) % 2 == 0 {
                     asset_usdc()
                 } else {
-                    asset_rsk()
+                    asset_reesk()
                 },
                 amount_in: Amount(10 + u128::from(i)),
                 min_amount_out: Amount(1),
@@ -77,14 +77,14 @@ fn stress_1000_swaps_accounting_holds() {
                 pool_id: w.pool_id,
                 trader: w.trader,
                 token_in: if i % 2 == 0 {
-                    asset_rsk()
+                    asset_reesk()
                 } else {
                     asset_usdc()
                 },
                 token_out: if i % 2 == 0 {
                     asset_usdc()
                 } else {
-                    asset_rsk()
+                    asset_reesk()
                 },
                 amount_in: Amount(5),
                 min_amount_out: Amount(0),

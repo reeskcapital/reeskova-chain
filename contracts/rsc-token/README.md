@@ -5,14 +5,14 @@ lista para desplegar y para copiar como base de tu propio contrato.
 
 - Transferencias, quema, permisos (`allowance`) y emision opcional con tope.
 - Inmutable: una vez desplegado nadie cambia el codigo.
-- No acepta `arsk`: si alguien adjunta fondos nativos, la llamada falla.
+- No acepta `areesk`: si alguien adjunta fondos nativos, la llamada falla.
 
 ## Desplegar en 5 minutos
 
 ```powershell
 # 1. Tu clave (guarda el archivo; quien lo tenga controla la cuenta)
 cargo run -p rsc-cli -- keygen --key dev.json
-# 2. Envia algo de RSK a la direccion que imprime y comprueba el saldo
+# 2. Envia algo de REESK a la direccion que imprime y comprueba el saldo
 cargo run -p rsc-cli -- --key dev.json whoami
 
 # 3. Despliega el token (el WASM ya compilado esta en artifacts/)

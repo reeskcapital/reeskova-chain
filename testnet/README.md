@@ -26,7 +26,7 @@ Distributed mode requires `min_validators_for_distributed = 4`.
 
 | Tag | Decimals | Purpose |
 |-----|----------|---------|
-| `tRSK` | 18 | Test RSK-like asset |
+| `tREESK` | 18 | Test REESK-like asset |
 | `tUSDC` | 6 | Test USDC-like asset |
 
 Funded only via `AmmRuntime::credit_asset` / genesis helpers in tests.

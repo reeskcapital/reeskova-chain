@@ -221,7 +221,7 @@ async function loadRegistry() {
   note($("factory-note"), "Fábrica verificada por el nodo: " + factory + " · " + config.token_count + " activos registrados.");
   const fee = config.creation_fee === "0"
     ? "Tarifa de creación: gratis."
-    : "Tarifa de creación: " + config.creation_fee + " arsk, que van a " + config.treasury + ".";
+    : "Tarifa de creación: " + config.creation_fee + " areesk, que van a " + config.treasury + ".";
   note($("new-fee"), fee);
   syncSendForm();
 }
@@ -350,10 +350,10 @@ syncCreateForm();
 
 RscNet.call("rsc_getNodeInfo", {})
   .then((info) => {
-    $("network").textContent = info.network_id + " · chain " + info.chain_id + " · moneda " + (info.currency_symbol || "RSK");
+    $("network").textContent = info.network_id + " · chain " + info.chain_id + " · moneda " + (info.currency_symbol || "REESK");
     $("api-note").textContent = "activo " + (RscNet.active() || "—");
     if (info.currency_name || info.currency_symbol) {
-      $("currency-name").textContent = (info.currency_name || "Reeskova") + " · " + (info.currency_symbol || "RSK");
+      $("currency-name").textContent = (info.currency_name || "Reeskova") + " · " + (info.currency_symbol || "REESK");
     }
     if (typeof info.currency_logo === "string" && /^[a-z0-9._-]+$/i.test(info.currency_logo)) {
       $("currency-logo").src = info.currency_logo;
@@ -366,7 +366,7 @@ RscNet.call("rsc_getNodeInfo", {})
 
 RscNet.call("rsc_getAssets", {})
   .then((assets) => {
-    const native = (assets || []).find((asset) => asset.symbol === "RSK");
+    const native = (assets || []).find((asset) => asset.symbol === "REESK");
     if (native && typeof native.logo === "string" && /^[a-z0-9._-]+$/i.test(native.logo)) {
       $("currency-logo").src = native.logo;
     }

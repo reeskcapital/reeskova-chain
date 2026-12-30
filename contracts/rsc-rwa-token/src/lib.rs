@@ -320,7 +320,7 @@ mod tests {
         let paid = execute(
             c.deps.as_mut(),
             mock_env(),
-            message_info(&alice, &[Coin::new(1u128, "arsk")]),
+            message_info(&alice, &[Coin::new(1u128, "areesk")]),
             transfer(&issuer, 1),
         );
         assert_eq!(paid.unwrap_err(), RwaError::FundsNotAccepted);

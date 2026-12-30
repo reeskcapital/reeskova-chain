@@ -62,9 +62,20 @@ pub fn is_wallet_name_envelope(raw: &[u8]) -> bool {
     raw.starts_with(WALLET_NAME_PREFIX)
 }
 
-/// Sobre que el ledger no interpreta: social o nombre de wallet.
+/// Prefijo de los pagos que el productor aplicó antes de sellar el bloque.
+///
+/// No es una [`Transaction`]. Un seguidor repite esos pagos para llegar a la
+/// misma raíz de estado.
+pub const PAYOUT_NOTE_PREFIX: &[u8] = b"RSC/PAYOUT/V1\n";
+
+/// `true` si `raw` describe pagos previos al bloque.
+pub fn is_payout_note(raw: &[u8]) -> bool {
+    raw.starts_with(PAYOUT_NOTE_PREFIX)
+}
+
+/// Sobre que el ledger no interpreta: social, nombre de wallet o pagos.
 pub fn is_block_note(raw: &[u8]) -> bool {
-    is_social_envelope(raw) || is_wallet_name_envelope(raw)
+    is_social_envelope(raw) || is_wallet_name_envelope(raw) || is_payout_note(raw)
 }
 
 /// Carga útil de una transacción v1.

@@ -88,8 +88,8 @@ function showBalance(text, bad) {
   if (!bad) {
     const img = document.createElement("img");
     img.className = "coin coin-sm";
-    img.src = "rsk-logo.png";
-    img.alt = "RSK";
+    img.src = "reesk-logo.png";
+    img.alt = "REESK";
     img.width = 28;
     img.height = 28;
     balanceEl.appendChild(img);
@@ -102,7 +102,7 @@ function showBalance(text, bad) {
 async function showIdentity() {
   const info = await RscNet.call("rsc_getNodeInfo", {});
   document.getElementById("network").textContent =
-    info.network_id + " · chain " + info.chain_id;
+    info.network_id + " · chain " + info.chain_id + " · moneda " + (info.currency_symbol || "REESK");
   apiNote.textContent = "activo " + (RscNet.active() || "—");
 }
 
@@ -131,7 +131,7 @@ async function loadBalance() {
   if (!account) return;
   try {
     const balance = await RscNet.call("rsc_getBalance", { account });
-    showBalance("Saldo de prueba: " + balance.balance + " RSK, sin valor monetario");
+    showBalance("Saldo de prueba: " + balance.balance + " REESK, sin valor monetario");
   } catch (error) {
     showBalance(error.code === -32000 ? "La cuenta todavía no está en el estado." : error.message, true);
   }

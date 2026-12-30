@@ -76,6 +76,8 @@ pub fn classify_method(method: &str) -> MethodClass {
         | "rsc_getSocialMedia" => MethodClass::Read,
         "rsc_getBlock"
         | "rsc_getBlockByHeight"
+        | "rsc_getRawBlockRange"
+        | "rsc_getStateSnapshot"
         | "rsc_getTransaction"
         | "rsc_getAccountTransactions" => MethodClass::Archive,
         "rsc_sendTransaction" | "rsc_putSocialMail" | "rsc_putSocialMedia" => MethodClass::Submit,

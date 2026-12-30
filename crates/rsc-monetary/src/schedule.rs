@@ -1,17 +1,17 @@
 //! Subsidio de minería por persona.
 //!
-//! Los primeros cobran 0,10 RSK al día cada uno. Ese pago se mantiene
+//! Los primeros cobran 0,10 REESK al día cada uno. Ese pago se mantiene
 //! mientras sean 900 o menos, porque 900 × 0,10 = 90. A partir de ahí la
-//! red reparte 90 RSK al día y cada persona cobra menos. No se emite de
+//! red reparte 90 REESK al día y cada persona cobra menos. No se emite de
 //! más que la reserva que quede, ni el residuo que no se puede partir
 //! en partes iguales.
 
 use crate::policy::AMOUNT_SCALE;
 
-/// 0,10 RSK por persona y día, en unidades mínimas.
+/// 0,10 REESK por persona y día, en unidades mínimas.
 pub const PERSONAL_DAILY_CAP: u128 = AMOUNT_SCALE / 10;
 
-/// 90 RSK al día para toda la red, en unidades mínimas.
+/// 90 REESK al día para toda la red, en unidades mínimas.
 pub const NETWORK_DAILY_CAP: u128 = AMOUNT_SCALE * 90;
 
 /// Segundos de un día de cadena. El reloj es el timestamp del bloque.
@@ -28,7 +28,7 @@ pub fn chain_day(genesis_timestamp: u64, block_timestamp: u64) -> u64 {
 
 /// Lo que cobra una persona en un día con `payees` personas cobrando.
 ///
-/// Cero si no hay nadie. 0,10 RSK hasta 900 personas. Después, 90 RSK
+/// Cero si no hay nadie. 0,10 REESK hasta 900 personas. Después, 90 REESK
 /// partidos entre todas.
 pub fn personal_daily_subsidy(payees: u64) -> u128 {
     if payees == 0 {

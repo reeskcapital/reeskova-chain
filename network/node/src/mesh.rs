@@ -21,9 +21,15 @@ use rsc_p2p::{
 use rsc_state::StateTransition;
 
 use super::{
-    load_monetary_runtime, load_network_parameters, persist_monetary_runtime,
+    keeper, load_monetary_runtime, load_network_parameters, persist_monetary_runtime,
     push_transfer_operation, rebuild_ledger, store_finality, ChainBody,
 };
+
+struct StateFetch {
+    peer: PeerId,
+    request: RscRequestId,
+    download: keeper::SnapshotDownload,
+}
 
 pub(crate) struct Mesh {
     book: PeerBook,
@@ -37,6 +43,16 @@ pub(crate) struct Mesh {
     sync_peers: Vec<PeerId>,
     sync_from: Option<PeerId>,
     social: Arc<super::social::SocialBook>,
+    /// El guardián copia la cadena pública aunque el génesis no traiga comité.
+    follow: bool,
+    /// Pares que ya dijeron que no tienen un bloque más alto.
+    level_peers: Vec<PeerId>,
+    next_peer: usize,
+    names: Option<Arc<super::names::NameBook>>,
+    served: Option<keeper::ServedSnapshot>,
+    fetch: Option<StateFetch>,
+    fetched: Option<Vec<u8>>,
+    last_fetch: Option<std::time::Instant>,
 }
 
 impl Mesh {
@@ -68,7 +84,152 @@ impl Mesh {
             sync_peers: Vec::new(),
             sync_from: None,
             social,
+            follow: false,
+            level_peers: Vec::new(),
+            next_peer: 0,
+            names: None,
+            served: None,
+            fetch: None,
+            fetched: None,
+            last_fetch: None,
         }
+    }
+
+    /// Copia e importa la cadena pública. Lo enciende `RSC_KEEP_NETWORK`.
+    pub(crate) fn follow_public_chain(&mut self, names: Option<Arc<super::names::NameBook>>) {
+        self.follow = true;
+        self.names = names;
+    }
+
+    /// Pregunta por turno a cada par si tiene bloques nuevos.
+    pub(crate) fn catch_up(&mut self, network: &NetworkHandle, chain: &Mutex<ChainBody>) {
+        if !self.follow || self.sync_peers.is_empty() {
+            return;
+        }
+        if self.sync_from.is_none() {
+            let waiting = self
+                .sync_peers
+                .iter()
+                .copied()
+                .find(|peer| !self.level_peers.contains(peer));
+            let peer = waiting.unwrap_or_else(|| {
+                self.next_peer = self.next_peer.wrapping_add(1);
+                self.sync_peers[self.next_peer % self.sync_peers.len()]
+            });
+            self.request_range(network, chain, peer);
+        }
+        self.fetch_state(network, chain);
+    }
+
+    fn fetch_state(&mut self, network: &NetworkHandle, chain: &Mutex<ChainBody>) {
+        if self.fetch.is_some() || self.fetched.is_some() {
+            return;
+        }
+        if self
+            .last_fetch
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30))
+        {
+            return;
+        }
+        let Some(peer) = self.level_peers.first().copied() else {
+            return;
+        };
+        let stale = chain
+            .lock()
+            .map(|body| !keeper::state_matches_tip(&body))
+            .unwrap_or(false);
+        if !stale {
+            return;
+        }
+        self.last_fetch = Some(std::time::Instant::now());
+        self.ask_state(network, peer, keeper::SnapshotDownload::default());
+    }
+
+    fn ask_state(&mut self, network: &NetworkHandle, peer: PeerId, download: keeper::SnapshotDownload) {
+        let hash = keeper::snapshot_request(&download.id, download.bytes.len());
+        if let Ok(request) = network.request(peer, RscRequest::GetBlockByHash { hash }) {
+            self.fetch = Some(StateFetch {
+                peer,
+                request,
+                download,
+            });
+        }
+    }
+
+    fn take_state(
+        &mut self,
+        pool: &Mempool,
+        network: &NetworkHandle,
+        chain: &Mutex<ChainBody>,
+        mut fetch: StateFetch,
+        response: RscResponse,
+    ) {
+        let RscResponse::Blocks { payloads } = response else {
+            return;
+        };
+        match fetch.download.push(&payloads) {
+            Ok(false) => self.ask_state(network, fetch.peer, fetch.download),
+            Ok(true) => {
+                self.fetched = Some(fetch.download.bytes);
+                self.install_state(pool, chain);
+                if self.fetched.is_some() && self.sync_from.is_none() {
+                    self.request_range(network, chain, fetch.peer);
+                }
+            }
+            Err(err) => eprintln!("copia de estado: {err}"),
+        }
+    }
+
+    fn install_state(&mut self, pool: &Mempool, chain: &Mutex<ChainBody>) {
+        let Some(bytes) = self.fetched.take() else {
+            return;
+        };
+        let Ok(height) = keeper::snapshot_height(&bytes) else {
+            return;
+        };
+        let Ok(mut body) = chain.lock() else {
+            return;
+        };
+        let local = super::tip_block(&body.store)
+            .map(|block| block.header.height.0)
+            .unwrap_or(0);
+        if local < height {
+            self.fetched = Some(bytes);
+            return;
+        }
+        let books = keeper::Books {
+            pool,
+            social: &self.social,
+            names: self.names.as_deref(),
+        };
+        match keeper::import_snapshot(&mut body, &books, &bytes) {
+            Ok(()) => eprintln!("estado recuperado en {height}"),
+            Err(err) => eprintln!("copia de estado: {err}"),
+        }
+    }
+
+    pub(crate) fn has_sync_peer(&self) -> bool {
+        !self.sync_peers.is_empty()
+    }
+
+    /// Un guardián solo sella si ya tiene cadena y ningún par va por delante.
+    pub(crate) fn ready_to_seal(&self, height: u64) -> bool {
+        self.follow
+            && height > 0
+            && self
+                .sync_peers
+                .iter()
+                .all(|peer| self.level_peers.contains(peer))
+    }
+
+    fn mark_level(&mut self, peer: PeerId) {
+        if !self.level_peers.contains(&peer) {
+            self.level_peers.push(peer);
+        }
+    }
+
+    fn mark_ahead(&mut self, peer: PeerId) {
+        self.level_peers.retain(|id| *id != peer);
     }
 
     pub(crate) fn dial_targets(&self) -> Vec<String> {
@@ -101,6 +262,10 @@ impl Mesh {
                     }
                 }
                 self.sync_peers.retain(|id| *id != peer);
+                self.mark_ahead(peer);
+                if self.fetch.as_ref().is_some_and(|fetch| fetch.peer == peer) {
+                    self.fetch = None;
+                }
                 if self.sync_from == Some(peer) {
                     self.sync_from = None;
                     if let Some(other) = self.sync_peers.first().copied() {
@@ -128,7 +293,7 @@ impl Mesh {
                     self.sync_peers.push(peer);
                 }
                 self.mark_peer_ok(&peer.to_string());
-                if committee && self.sync_from.is_none() {
+                if (committee || self.follow) && self.sync_from.is_none() {
                     self.request_range(network, chain, peer);
                 }
             }
@@ -156,6 +321,15 @@ impl Mesh {
                 }
             }
             NetworkEvent::GossipMessageReceived {
+                peer,
+                topic: GossipTopic::Blocks,
+                data,
+                message_id,
+            } if self.follow && !committee => {
+                let acceptance = self.on_followed_block(pool, network, chain, peer, &data);
+                let _ = network.report_gossip_validation(message_id, acceptance);
+            }
+            NetworkEvent::GossipMessageReceived {
                 topic,
                 data,
                 message_id,
@@ -166,15 +340,39 @@ impl Mesh {
                 request,
                 ..
             } => self.serve(network, chain, request_id, request),
-            NetworkEvent::ResponseReceived { peer, response, .. } => {
+            NetworkEvent::ResponseReceived {
+                peer,
+                request_id,
+                response,
+            } => {
+                if self.fetch.as_ref().is_some_and(|fetch| fetch.request == request_id) {
+                    if let Some(fetch) = self.fetch.take() {
+                        self.take_state(pool, network, chain, fetch, response);
+                    }
+                    return;
+                }
                 if self.sync_from == Some(peer) {
                     self.sync_from = None;
                 }
-                self.take_range(pool, network, chain, peer, response);
+                if self.follow && !committee {
+                    self.take_followed(pool, network, chain, peer, response);
+                } else {
+                    self.take_range(pool, network, chain, peer, response);
+                }
             }
-            NetworkEvent::RequestFailed { peer, .. } => {
+            NetworkEvent::RequestFailed {
+                peer, request_id, ..
+            } => {
+                if self.fetch.as_ref().is_some_and(|fetch| fetch.request == request_id) {
+                    self.fetch = None;
+                    return;
+                }
                 if self.sync_from == Some(peer) {
                     self.sync_from = None;
+                    if self.follow {
+                        // Un par que no contesta no puede frenar el relevo para siempre.
+                        self.mark_level(peer);
+                    }
                     eprintln!("sincronización fallida");
                 }
             }
@@ -281,6 +479,109 @@ impl Mesh {
             Ingress::Reject(reason) => {
                 eprintln!("{reason}");
                 let _ = network.report_gossip_validation(message_id, GossipAcceptance::Reject);
+            }
+        }
+    }
+
+    /// Copia un bloque que llega por gossip. Si falta un tramo, lo pide.
+    fn on_followed_block(
+        &mut self,
+        pool: &Mempool,
+        network: &NetworkHandle,
+        chain: &Mutex<ChainBody>,
+        peer: PeerId,
+        data: &[u8],
+    ) -> GossipAcceptance {
+        let Ok(block) = decode_block(data) else {
+            return GossipAcceptance::Reject;
+        };
+        let Ok(mut body) = chain.lock() else {
+            return GossipAcceptance::Reject;
+        };
+        let Ok(tip) = super::tip_block(&body.store) else {
+            return GossipAcceptance::Reject;
+        };
+        if block.header.chain_id != tip.header.chain_id {
+            return GossipAcceptance::Reject;
+        }
+        if block.header.height.0 > tip.header.height.0.saturating_add(1) {
+            drop(body);
+            self.mark_ahead(peer);
+            if self.sync_from.is_none() && self.sync_peers.contains(&peer) {
+                self.request_range(network, chain, peer);
+            }
+            return GossipAcceptance::Accept;
+        }
+        let books = keeper::Books {
+            pool,
+            social: &self.social,
+            names: self.names.as_deref(),
+        };
+        let height = block.header.height.0;
+        match keeper::follow_blocks(&mut body, &books, std::slice::from_ref(&block)) {
+            Ok(applied) => {
+                if applied > 0 {
+                    eprintln!("bloque copiado {height}");
+                }
+                GossipAcceptance::Accept
+            }
+            Err(err) => {
+                eprintln!("bloque rechazado: {err}");
+                GossipAcceptance::Reject
+            }
+        }
+    }
+
+    fn take_followed(
+        &mut self,
+        pool: &Mempool,
+        network: &NetworkHandle,
+        chain: &Mutex<ChainBody>,
+        peer: PeerId,
+        response: RscResponse,
+    ) {
+        let RscResponse::Blocks { payloads } = response else {
+            self.mark_level(peer);
+            self.install_state(pool, chain);
+            // Si el bloque de la copia sigue sin llegar, se descarta esa copia.
+            self.fetched = None;
+            return;
+        };
+        let mut blocks = Vec::with_capacity(payloads.len());
+        for payload in &payloads {
+            match decode_block(payload) {
+                Ok(block) => blocks.push(block),
+                Err(_) => {
+                    eprintln!("lote rechazado: invalid encoding");
+                    self.mark_level(peer);
+                    return;
+                }
+            }
+        }
+        let outcome = {
+            let Ok(mut body) = chain.lock() else {
+                return;
+            };
+            let books = keeper::Books {
+                pool,
+                social: &self.social,
+                names: self.names.as_deref(),
+            };
+            keeper::follow_blocks(&mut body, &books, &blocks)
+        };
+        match outcome {
+            Ok(applied) if applied > 0 => {
+                if applied > 1 {
+                    eprintln!("lote sincronizado {applied}");
+                }
+                self.mark_ahead(peer);
+                self.install_state(pool, chain);
+                self.request_range(network, chain, peer);
+            }
+            Ok(_) => self.mark_level(peer),
+            Err(err) => {
+                eprintln!("lote rechazado: {err}");
+                self.mark_level(peer);
             }
         }
     }
@@ -444,19 +745,24 @@ impl Mesh {
         };
         let start = block.header.height.0.saturating_add(1);
         drop(body);
-        self.sync_from = Some(peer);
-        eprintln!("sincronización pedida {start}");
-        let _ = network.request(
+        let span = if self.follow { keeper::RANGE_BLOCKS - 1 } else { 8 };
+        if !self.follow {
+            eprintln!("sincronización pedida {start}");
+        }
+        let sent = network.request(
             peer,
             RscRequest::GetBlockRange {
                 start,
-                end: start.saturating_add(8),
+                end: start.saturating_add(span),
             },
         );
+        if sent.is_ok() || !self.follow {
+            self.sync_from = Some(peer);
+        }
     }
 
     fn serve(
-        &self,
+        &mut self,
         network: &NetworkHandle,
         chain: &Mutex<ChainBody>,
         id: RscRequestId,
@@ -476,6 +782,15 @@ impl Mesh {
                 None => RscResponse::Empty,
             },
             RscRequest::GetBlockByHash { hash } => {
+                if let Some((wanted, offset)) = keeper::parse_snapshot_request(&hash) {
+                    let response =
+                        match keeper::serve_snapshot_chunk(&body, &mut self.served, wanted, offset) {
+                            Some(payloads) => RscResponse::Blocks { payloads },
+                            None => RscResponse::Empty,
+                        };
+                    let _ = network.send_response(id, response);
+                    return;
+                }
                 let Ok(raw) = <[u8; 32]>::try_from(hash.as_slice()) else {
                     return;
                 };
@@ -493,11 +808,18 @@ impl Mesh {
                 if end < start {
                     RscResponse::Empty
                 } else {
-                    let last = end.min(start.saturating_add(8));
+                    let last = end.min(start.saturating_add(keeper::RANGE_BLOCKS - 1));
                     let mut payloads = Vec::new();
+                    let mut total = 0usize;
                     for height in start..=last {
                         match encoded_at(&body, height) {
-                            Some(bytes) => payloads.push(bytes),
+                            Some(bytes) => {
+                                if !payloads.is_empty() && total + bytes.len() > keeper::RANGE_BYTES {
+                                    break;
+                                }
+                                total += bytes.len();
+                                payloads.push(bytes);
+                            }
                             None => break,
                         }
                     }
@@ -752,6 +1074,22 @@ pub(crate) fn import_block(
                 )));
                 continue;
             }
+            if let rsc_ledger::TransactionPayload::CreateAccount { owner_key_id } =
+                transaction.payload.clone()
+            {
+                let derived = rsc_state::derive_account_id(&owner_key_id);
+                if ledger_only.len() != 1
+                    || transaction.sender.0 != *derived.as_bytes()
+                    || transaction.nonce != 0
+                {
+                    return Err("cuenta distinta".into());
+                }
+                transition.push(rsc_state::StateOperation::CreateAccount { owner_key_id });
+                ids.push(rsc_core::TransactionId(Hash(
+                    *transaction.id().0.as_bytes(),
+                )));
+                continue;
+            }
             let rsc_ledger::TransactionPayload::Transfer { recipient, amount } =
                 transaction.payload.clone()
             else {
@@ -990,6 +1328,39 @@ mod tests {
         let targets = again.dial_targets();
         assert!(targets.iter().any(|addr| addr == &primary), "{targets:?}");
         assert!(targets.iter().any(|addr| addr == &alternate), "{targets:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_follower_does_not_seal_before_it_has_the_chain() {
+        let dir = std::env::temp_dir().join(format!(
+            "rsc-mesh-follow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut mesh = Mesh::open(
+            dir.to_str().unwrap(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            std::sync::Arc::new(super::super::social::SocialBook::memory()),
+        );
+        assert!(!mesh.ready_to_seal(4));
+        mesh.follow_public_chain(None);
+        assert!(!mesh.ready_to_seal(0));
+        assert!(mesh.ready_to_seal(4));
+        let peer = rsc_p2p::PeerId::random();
+        mesh.sync_peers.push(peer);
+        assert!(!mesh.ready_to_seal(4));
+        mesh.mark_level(peer);
+        mesh.sync_from = Some(peer);
+        assert!(mesh.ready_to_seal(4));
+        mesh.mark_ahead(peer);
+        assert!(!mesh.ready_to_seal(4));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

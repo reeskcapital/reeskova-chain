@@ -279,7 +279,7 @@ mod tests {
         let paid = execute(
             c.deps.as_mut(),
             mock_env(),
-            message_info(&alice, &[Coin::new(1u128, "arsk")]),
+            message_info(&alice, &[Coin::new(1u128, "areesk")]),
             transfer("casa-2", &alice),
         );
         assert_eq!(paid.unwrap_err(), NftError::FundsNotAccepted);

@@ -21,7 +21,7 @@ pub struct InstantiateMsg {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecuteMsg {
-    /// Publica un anuncio de venta bloqueando RSK (`arsk` adjuntos en `funds`).
+    /// Publica un anuncio de venta bloqueando REESK (`areesk` adjuntos en `funds`).
     CreateSellAd {
         seller_enc_pubkey: String,
         min_take: Uint128,
@@ -41,7 +41,7 @@ pub enum ExecuteMsg {
         payment_methods: Option<Vec<String>>,
         terms: Option<String>,
     },
-    /// Agrega liquidez en RSK a un anuncio de venta abierto (`arsk` en `funds`).
+    /// Agrega liquidez en REESK a un anuncio de venta abierto (`areesk` en `funds`).
     TopUpSellAd {
         ad_id: u64,
     },
@@ -54,7 +54,7 @@ pub enum ExecuteMsg {
     CloseSellAd {
         ad_id: u64,
     },
-    /// Publica un anuncio de compra (sin adjuntar RSK; el comprador paga en fiat).
+    /// Publica un anuncio de compra (sin adjuntar REESK; el comprador paga en fiat).
     CreateBuyAd {
         buyer_enc_pubkey: String,
         wanted: Uint128,
@@ -80,14 +80,14 @@ pub enum ExecuteMsg {
     CloseBuyAd {
         ad_id: u64,
     },
-    /// El comprador toma un anuncio de venta (reserva RSK ya bloqueados por el vendedor).
+    /// El comprador toma un anuncio de venta (reserva REESK ya bloqueados por el vendedor).
     TakeSellAd {
         ad_id: u64,
         amount: Uint128,
         payment_method: String,
         buyer_enc_pubkey: String,
     },
-    /// El vendedor toma un anuncio de compra adjuntando los RSK (`arsk` en `funds`).
+    /// El vendedor toma un anuncio de compra adjuntando los REESK (`areesk` en `funds`).
     TakeBuyAd {
         ad_id: u64,
         payment_method: String,
@@ -102,7 +102,7 @@ pub enum ExecuteMsg {
         trade_id: u64,
         payment_ref: Option<String>,
     },
-    /// El vendedor confirma haber recibido el pago fiat y libera los RSK al comprador.
+    /// El vendedor confirma haber recibido el pago fiat y libera los REESK al comprador.
     Release {
         trade_id: u64,
     },

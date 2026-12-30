@@ -33,7 +33,7 @@ Prepared by `start-testnet.ps1`:
 
 | Asset | Decimals | Tag | Value |
 |-------|----------|-----|-------|
-| Test RSK-like | 18 | `tRSK` / harness `0x52…` | **No monetary value** |
+| Test REESK-like | 18 | `tREESK` / harness `0x52…` | **No monetary value** |
 | Test USDC-like | 6 | `tUSDC` / harness `0x55…` | **No monetary value** |
 
 Harness accounts: provider `0x10…`, trader `0x20…`, authority `0xAA…`.
@@ -47,7 +47,7 @@ Harness accounts: provider `0x10…`, trader `0x20…`, authority `0xAA…`.
 | `tests/stage7_math_security.rs` | Overflow/underflow/div0, dust, large swaps, isqrt, fees, cumulative rounding, proptest |
 | `tests/stage7_adversarial.rs` | Replay, slippage, deadline, pause, duplicate pool, rollback, sink lock, unbalanced mint, competing swaps |
 | `tests/stage7_consistency.rs` | 4-replica fingerprints, divergent seeds, 1000-swap stress |
-| `tests/stage7_harness.rs` | Deterministic RSK/USDC world + accounting asserts |
+| `tests/stage7_harness.rs` | Deterministic REESK/USDC world + accounting asserts |
 | `native/stage7_native.rs` | 4× `AmmRuntime` + signature/nonce + snapshot CF (needs RocksDB) |
 | `benches/amm_swaps.rs` | Criterion exact-input + ×100 |
 | Prior Stages 1–5 suites | Math, pool, liquidity, swap, fees, accounting |

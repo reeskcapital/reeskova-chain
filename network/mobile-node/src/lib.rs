@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rsc_node_tiers::{NodeTier, TierCapacity, MOBILE_QUARTERS_PER_NODE};
 
-/// 0,000001 RSK por minuto de un nodo 4/4, en unidades de `10^18`.
+/// 0,000001 REESK por minuto de un nodo 4/4, en unidades de `10^18`.
 ///
 /// Un cuarto (1/4) cobra la cuarta parte. El minuto `n` cobra `1/n` de esa
 /// base: el primero es el más alto y cada minuto siguiente paga menos.
@@ -172,7 +172,7 @@ impl MobileNodes {
     /// Unidades ya ganadas por ese cuarto hasta `now`.
     ///
     /// El minuto en curso cuenta. Quien acaba de pulsar minar ya ve el
-    /// primer minuto: `0,00000025` RSK.
+    /// primer minuto: `0,00000025` REESK.
     pub fn reward_units(&self, user: &str, now: u64) -> u128 {
         let Ok(user) = user_id(user) else {
             return 0;

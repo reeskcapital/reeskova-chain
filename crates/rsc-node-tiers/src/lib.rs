@@ -7,7 +7,7 @@
 //! - El nodo móvil reparte ese mismo peso en **4 cuartos**; solo al sellar
 //!   4/4 equivale a un comunitario.
 //!
-//! No decide consenso ni emite RSK: solo fija unidades de capacidad
+//! No decide consenso ni emite REESK: solo fija unidades de capacidad
 //! comparables para ranking, cupos y reparto proporcional.
 
 #![forbid(unsafe_code)]

@@ -9,7 +9,7 @@ pub enum FactoryError {
     #[error("a treasury is required when the creation fee is not zero")]
     TreasuryRequired,
 
-    #[error("creation fee must be exactly {0} arsk")]
+    #[error("creation fee must be exactly {0} areesk")]
     WrongFee(String),
 
     #[error("invalid token symbol: 3 to 12 characters in A-Z, a-z, 0-9 or '-'")]

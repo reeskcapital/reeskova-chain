@@ -283,7 +283,7 @@ fn state_json(nodes: &MobileNodes, step: Option<&MineStep>) -> String {
                 "quarters": if quarters == 0 { 0 } else { 1 },
                 "minutes": minutes,
                 "reward_units": units.to_string(),
-                "reward_rsk": rsk_text(units),
+                "reward_reesk": reesk_text(units),
             })
         })
         .collect::<Vec<_>>();
@@ -294,7 +294,7 @@ fn state_json(nodes: &MobileNodes, step: Option<&MineStep>) -> String {
         "open_nodes": state.open_nodes,
         "partial_quarters": state.partial_quarters,
         "quarters_per_node": QUARTERS_PER_NODE,
-        "reward_per_minute_rsk": "0.000001",
+        "reward_per_minute_reesk": "0.000001",
         "api": nodes.api(),
         "links": links,
         "rewards": rewards,
@@ -302,7 +302,7 @@ fn state_json(nodes: &MobileNodes, step: Option<&MineStep>) -> String {
     .to_string()
 }
 
-fn rsk_text(units: u128) -> String {
+fn reesk_text(units: u128) -> String {
     const SCALE: u128 = 1_000_000_000_000_000_000;
     let whole = units / SCALE;
     let frac = units % SCALE;

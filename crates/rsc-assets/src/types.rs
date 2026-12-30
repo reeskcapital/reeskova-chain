@@ -70,7 +70,7 @@ pub fn native_asset_id() -> AssetId {
     AssetId(Hash(*digest.as_bytes()))
 }
 
-/// Metadatos por defecto del activo nativo (18 decimales, símbolo RSK).
+/// Metadatos por defecto del activo nativo (18 decimales, símbolo REESK).
 pub fn default_native_metadata() -> AssetMetadata {
-    AssetMetadata::new(18, "RSK")
+    AssetMetadata::new(18, "REESK")
 }

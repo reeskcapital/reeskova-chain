@@ -1,4 +1,4 @@
-//! Política monetaria fundamental RSK v1.0.
+//! Política monetaria fundamental REESK v1.0.
 //!
 //! Constantes verificables. No emiten ni mueven fondos; solo definen los
 //! límites que el resto de motores deben respetar.
@@ -11,36 +11,36 @@ use serde::{Deserialize, Serialize};
 pub const MONETARY_POLICY_VERSION: u32 = 1;
 
 /// Símbolo canónico de la moneda nativa.
-pub const CURRENCY_SYMBOL: &str = "RSK";
+pub const CURRENCY_SYMBOL: &str = "REESK";
 
 /// Decimales de presentación (alineados con el activo nativo tipado).
 pub const AMOUNT_DECIMALS: u8 = 18;
 
-/// Unidades mínimas por 1 RSK (`10^18`).
+/// Unidades mínimas por 1 REESK (`10^18`).
 pub const AMOUNT_SCALE: u128 = 1_000_000_000_000_000_000;
 
-/// Supply máximo en RSK enteros (antes de escala).
+/// Supply máximo en REESK enteros (antes de escala).
 pub const MAX_SUPPLY_WHOLE: u128 = 35_999_999;
 
 /// Supply máximo en unidades mínimas.
 pub const MAX_SUPPLY: u128 = MAX_SUPPLY_WHOLE * AMOUNT_SCALE;
 
-/// Presupuesto minería: 21_599_999 RSK.
+/// Presupuesto minería: 21_599_999 REESK.
 pub const MINING_BUDGET: u128 = 21_599_999 * AMOUNT_SCALE;
 
-/// Presupuesto validadores / staking: 7_200_000 RSK.
+/// Presupuesto validadores / staking: 7_200_000 REESK.
 pub const VALIDATOR_BUDGET: u128 = 7_200_000 * AMOUNT_SCALE;
 
-/// Presupuesto comunidad: 5_400_000 RSK.
+/// Presupuesto comunidad: 5_400_000 REESK.
 pub const COMMUNITY_BUDGET: u128 = 5_400_000 * AMOUNT_SCALE;
 
-/// Presupuesto tesorería: 1_800_000 RSK.
+/// Presupuesto tesorería: 1_800_000 REESK.
 pub const TREASURY_BUDGET: u128 = 1_800_000 * AMOUNT_SCALE;
 
-/// Dentro de validadores: recompensas de holders (5_400_000 RSK).
+/// Dentro de validadores: recompensas de holders (5_400_000 REESK).
 pub const HOLDER_REWARDS_BUDGET: u128 = 5_400_000 * AMOUNT_SCALE;
 
-/// Dentro de validadores: operadores (1_800_000 RSK).
+/// Dentro de validadores: operadores (1_800_000 REESK).
 pub const OPERATOR_REWARDS_BUDGET: u128 = 1_800_000 * AMOUNT_SCALE;
 
 /// Porción de comisión de protocolo quemada (basis points). 30%.
@@ -132,7 +132,7 @@ impl MonetaryPolicy {
         }
     }
 
-    /// Convierte RSK enteros a unidades mínimas.
+    /// Convierte REESK enteros a unidades mínimas.
     pub fn whole_to_amount(whole: u128) -> Result<Amount, MonetaryError> {
         whole
             .checked_mul(AMOUNT_SCALE)
@@ -233,14 +233,14 @@ mod tests {
 
     #[test]
     fn amount_scale_is_1e18() {
-        // Debe coincidir con `rsc_genesis::RSK_AMOUNT_SCALE`.
+        // Debe coincidir con `rsc_genesis::REESK_AMOUNT_SCALE`.
         assert_eq!(AMOUNT_SCALE, 1_000_000_000_000_000_000);
         assert_eq!(AMOUNT_DECIMALS, 18);
     }
 
     #[test]
     fn budgets_match_published_policy_numbers() {
-        // Mantener alineado con `rsc_genesis::RSK_*_BUDGET`.
+        // Mantener alineado con `rsc_genesis::REESK_*_BUDGET`.
         assert_eq!(AMOUNT_SCALE, 1_000_000_000_000_000_000);
         assert_eq!(MAX_SUPPLY_WHOLE, 35_999_999);
         assert_eq!(MINING_BUDGET / AMOUNT_SCALE, 21_599_999);

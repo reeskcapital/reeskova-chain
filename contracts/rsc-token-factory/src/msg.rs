@@ -10,7 +10,7 @@ pub struct InstantiateMsg {
     pub nft_code_id: Option<u64>,
     /// `code_id` de `rsc-rwa-token`. Sin él no se crean tokens regulados.
     pub rwa_code_id: Option<u64>,
-    /// Precio en `arsk` por crear un activo. `0` lo hace gratuito.
+    /// Precio en `areesk` por crear un activo. `0` lo hace gratuito.
     pub creation_fee: Uint128,
     /// Recibe la tarifa. Obligatorio si `creation_fee > 0`.
     pub treasury: Option<String>,

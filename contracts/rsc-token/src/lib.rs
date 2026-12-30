@@ -2,7 +2,7 @@
 //!
 //! Plantilla lista para desplegar: transferencias, quema, permisos (allowance)
 //! y emisión opcional con tope. El contrato es inmutable y no admite fondos
-//! nativos, así que no puede retener `arsk` por error.
+//! nativos, así que no puede retener `areesk` por error.
 
 pub mod contract;
 pub mod error;
@@ -297,7 +297,7 @@ mod tests {
         let funded = instantiate(
             deps.as_mut(),
             mock_env(),
-            message_info(&alice, &[Coin::new(1u128, "arsk")]),
+            message_info(&alice, &[Coin::new(1u128, "areesk")]),
             base(),
         );
         assert_eq!(funded.unwrap_err(), TokenError::FundsNotAccepted);

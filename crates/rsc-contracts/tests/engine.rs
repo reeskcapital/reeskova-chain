@@ -26,14 +26,14 @@ fn wat_string(text: &str) -> String {
 /// Contrato de prueba.
 ///
 /// `instantiate` guarda el mensaje en la clave `k`. `execute` también, y según
-/// la longitud del mensaje: 1 byte devuelve error, 2 bytes envía 5 arsk a
+/// la longitud del mensaje: 1 byte devuelve error, 2 bytes envía 5 areesk a
 /// `recipient`, 3 bytes entra en un bucle infinito, otro tamaño responde ok.
 /// `query` responde siempre `{}`.
 fn test_contract(recipient: &AccountId) -> Vec<u8> {
     let ok = r#"{"ok":{"messages":[],"attributes":[{"key":"action","value":"ok"}],"events":[],"data":null}}"#;
     let err = r#"{"error":"boom"}"#;
     let send = format!(
-        r#"{{"ok":{{"messages":[{{"id":0,"payload":"","msg":{{"bank":{{"send":{{"to_address":"{}","amount":[{{"denom":"arsk","amount":"5"}}]}}}}}},"gas_limit":null,"reply_on":"never"}}],"attributes":[],"events":[],"data":null}}}}"#,
+        r#"{{"ok":{{"messages":[{{"id":0,"payload":"","msg":{{"bank":{{"send":{{"to_address":"{}","amount":[{{"denom":"areesk","amount":"5"}}]}}}}}},"gas_limit":null,"reply_on":"never"}}],"attributes":[],"events":[],"data":null}}}}"#,
         format_address(recipient.as_bytes())
     );
     let query = r#"{"ok":"e30="}"#;
@@ -632,15 +632,15 @@ fn the_real_token_contract_runs_on_the_engine() {
 const ESCROW_WASM: &[u8] =
     include_bytes!("../../../contracts/rsc-p2p-escrow/artifacts/rsc_p2p_escrow.wasm");
 
-/// El escrow P2P real custodia RSK nativo: el vendedor bloquea, el comprador
+/// El escrow P2P real custodia REESK nativo: el vendedor bloquea, el comprador
 /// toma y marca pagado, y al liberar el comprador cobra el neto y la
-/// tesorería la comisión fija. Ningún arsk aparece ni desaparece.
+/// tesorería la comisión fija. Ningún areesk aparece ni desaparece.
 #[test]
 fn the_real_p2p_escrow_holds_and_releases_native_funds() {
-    const RSK: u128 = 1_000_000_000_000_000_000;
+    const REESK: u128 = 1_000_000_000_000_000_000;
     let mut chain = Chain::new();
     let (bob, treasury) = (chain.bob, chain.fee_pool);
-    chain.fund(bob, 1_000 * RSK);
+    chain.fund(bob, 1_000 * REESK);
 
     let stored = chain.commit_with_gas(
         ContractCallKind::StoreCode {
@@ -656,9 +656,9 @@ fn the_real_p2p_escrow_holds_and_releases_native_funds() {
         "arbiter": format_address(treasury.as_bytes()),
         "arbiter_enc_pubkey": "a1".repeat(32),
         "treasury": format_address(treasury.as_bytes()),
-        "fixed_fee": (RSK / 10).to_string(),
-        "min_trade": RSK.to_string(),
-        "max_trade": (10_000 * RSK).to_string(),
+        "fixed_fee": (REESK / 10).to_string(),
+        "min_trade": REESK.to_string(),
+        "max_trade": (10_000 * REESK).to_string(),
         "payment_window_secs": 1_800,
         "dispute_after_secs": 900,
         "max_open_trades_per_buyer": 3,
@@ -683,11 +683,11 @@ fn the_real_p2p_escrow_holds_and_releases_native_funds() {
 
     let ad = chain.commit(call(
         escrow,
-        100 * RSK,
+        100 * REESK,
         serde_json::json!({ "create_sell_ad": {
             "seller_enc_pubkey": "11".repeat(32),
-            "min_take": (10 * RSK).to_string(),
-            "max_take": (50 * RSK).to_string(),
+            "min_take": (10 * REESK).to_string(),
+            "max_take": (50 * REESK).to_string(),
             "fiat_currency": "BRL",
             "unit_price_minor": 502,
             "payment_methods": ["bank"],
@@ -696,7 +696,7 @@ fn the_real_p2p_escrow_holds_and_releases_native_funds() {
     ));
     assert!(ad.receipt.success, "{:?}", ad.receipt.error);
     eprintln!("create_sell_ad gas: {}", ad.receipt.gas_used);
-    assert_eq!(chain.balance(&escrow), 100 * RSK);
+    assert_eq!(chain.balance(&escrow), 100 * REESK);
 
     let taken = chain.commit_as(
         bob,
@@ -705,7 +705,7 @@ fn the_real_p2p_escrow_holds_and_releases_native_funds() {
             0,
             serde_json::json!({ "take_sell_ad": {
                 "ad_id": 1,
-                "amount": (20 * RSK).to_string(),
+                "amount": (20 * REESK).to_string(),
                 "payment_method": "bank",
                 "buyer_enc_pubkey": "22".repeat(32)
             }}),
@@ -727,7 +727,7 @@ fn the_real_p2p_escrow_holds_and_releases_native_funds() {
         .as_deref()
         .unwrap()
         .contains("invalid trade status"));
-    assert_eq!(chain.balance(&escrow), 100 * RSK);
+    assert_eq!(chain.balance(&escrow), 100 * REESK);
 
     let paid = chain.commit_as(
         bob,
@@ -750,19 +750,19 @@ fn the_real_p2p_escrow_holds_and_releases_native_funds() {
     assert!(released.receipt.success, "{:?}", released.receipt.error);
     eprintln!("release gas: {}", released.receipt.gas_used);
     let validator_share = released.fee - released.fee * 3 / 10;
-    assert_eq!(chain.balance(&bob), bob_before + 20 * RSK - RSK / 10);
+    assert_eq!(chain.balance(&bob), bob_before + 20 * REESK - REESK / 10);
     assert_eq!(
         chain.balance(&treasury),
-        treasury_before + RSK / 10 + validator_share
+        treasury_before + REESK / 10 + validator_share
     );
-    assert_eq!(chain.balance(&escrow), 80 * RSK);
+    assert_eq!(chain.balance(&escrow), 80 * REESK);
 
     let trade = query_json(&chain, &escrow, r#"{"trade":{"trade_id":1}}"#);
     assert_eq!(trade["status"], serde_json::json!("released"));
     let stats = query_json(&chain, &escrow, r#"{"stats":{}}"#);
-    assert_eq!(stats["total_custody"], serde_json::json!((80 * RSK).to_string()));
+    assert_eq!(stats["total_custody"], serde_json::json!((80 * REESK).to_string()));
     assert_eq!(
         stats["total_fees_collected"],
-        serde_json::json!((RSK / 10).to_string())
+        serde_json::json!((REESK / 10).to_string())
     );
 }

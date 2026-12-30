@@ -1,8 +1,8 @@
 use cosmwasm_std::{from_json, to_json_vec, Addr, Order, StdError, StdResult, Storage, Uint128};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const NATIVE_DENOM: &str = "arsk";
-pub const ARSK_SCALE: u128 = 1_000_000_000_000_000_000;
+pub const NATIVE_DENOM: &str = "areesk";
+pub const AREESK_SCALE: u128 = 1_000_000_000_000_000_000;
 pub const BPS_DENOMINATOR: u16 = 10_000;
 pub const MAX_PAGE_LIMIT: u32 = 50;
 pub const DEFAULT_PAGE_LIMIT: u32 = 25;
@@ -142,7 +142,7 @@ pub struct TraderStats {
     pub completed_trades: u64,
     pub disputed_trades: u64,
     pub expired_as_buyer: u64,
-    pub volume_arsk: Uint128,
+    pub volume_areesk: Uint128,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
