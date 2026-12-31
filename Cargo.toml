@@ -27,6 +27,7 @@ members = [
     "network/mobile-node",
     "network/community-node",
     "contracts/rsc-p2p-escrow",
+    "contracts/rsc-p2p-auto",
     "contracts/rsc-token",
     "contracts/rsc-token-factory",
     "contracts/rsc-nft",

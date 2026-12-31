@@ -5228,6 +5228,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsc-p2p-auto"
+version = "0.1.0"
+dependencies = [
+ "cosmwasm-std",
+ "serde",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "rsc-p2p-escrow"
 version = "0.1.0"
 dependencies = [

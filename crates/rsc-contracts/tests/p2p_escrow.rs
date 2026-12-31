@@ -328,3 +328,70 @@ fn full_p2p_escrow_lifecycle_on_real_cosmwasm_vm() {
     assert_eq!(stats["total_custody"], (75 * ONE_REESK).to_string());
     assert_eq!(stats["total_fees_collected"], FIXED_FEE.to_string());
 }
+
+/// Ciclo completo de `rsc-p2p-auto` con el límite de gas que usa la app (el verificador usa uno mayor).
+#[test]
+fn p2p_auto_lifecycle_on_real_cosmwasm_vm() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let raw = std::fs::read(root.join("contracts/rsc-p2p-auto/artifacts/rsc_p2p_auto.wasm"))
+        .expect("Falta compilar rsc_p2p_auto.wasm");
+    let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+    gz.write_all(&raw).unwrap();
+    let mut chain = LiveChain::new();
+    let stored = chain.commit(chain.admin, 8_000_000, ContractCallKind::StoreCode { wasm: gz.finish().unwrap() });
+    assert!(stored.receipt.success, "{:?}", stored.receipt.error);
+
+    let addr = |a: AccountId| format_address(a.as_bytes());
+    let assets: Vec<Value> = (0..11)
+        .map(|i| json!({"id": format!("usdt-{i}"), "chain_id": 56, "token": format!("0x{:040x}", i + 1), "decimals": 18, "symbol": "USDT"}))
+        .collect();
+    let init = json!({
+        "admin": addr(chain.admin), "verifier": addr(chain.arbiter), "treasury": addr(chain.treasury),
+        "fixed_fee": FIXED_FEE.to_string(), "min_trade": ONE_REESK.to_string(),
+        "max_trade": (1000 * ONE_REESK).to_string(), "payment_window_secs": 1200,
+        "settle_grace_secs": 86_400, "max_open_trades_per_buyer": 3,
+        "max_open_offers_per_seller": 5, "assets": assets
+    });
+    let created = chain.commit(chain.admin, 3_000_000, ContractCallKind::Instantiate {
+        code_id: 1, funds: 0, label: "rsc-p2p-auto".into(), msg: serde_json::to_vec(&init).unwrap(),
+    });
+    assert!(created.receipt.success, "{:?}", created.receipt.error);
+    println!("instantiate gas {}", created.receipt.gas_used);
+    let c = contract_address(1);
+    let exec = |chain: &mut LiveChain, who: AccountId, funds: u128, msg: Value| {
+        let out = chain.commit(who, 800_000, ContractCallKind::Execute {
+            contract: *c.as_bytes(), funds, msg: serde_json::to_vec(&msg).unwrap(),
+        });
+        assert!(out.receipt.success, "{msg}: {:?}", out.receipt.error);
+        println!("{msg} gas {}", out.receipt.gas_used);
+    };
+    let (seller, buyer, verifier) = (chain.seller, chain.buyer, chain.arbiter);
+    let payee = format!("0x{}", "51".repeat(20));
+    let open = |id: u64| json!({"open_trade": {"offer_id": id, "amount": (10 * ONE_REESK).to_string(),
+        "payer": format!("0x{}", "b1".repeat(20)), "payer_proof": format!("0x{}", "ab".repeat(65)),
+        "max_pay": (20 * ONE_REESK).to_string()}});
+    for _ in 0..5 {
+        exec(&mut chain, seller, 100 * ONE_REESK, json!({"create_offer": {"asset": "usdt-10",
+            "price": (2 * ONE_REESK).to_string(), "payee": payee,
+            "min_take": ONE_REESK.to_string(), "max_take": (100 * ONE_REESK).to_string()}}));
+    }
+    exec(&mut chain, buyer, 0, open(1));
+    let list = chain.query(&c, json!({"open_trades": {"after": null, "limit": 30}}));
+    assert_eq!(list["trades"][0]["pay_amount"], (20 * ONE_REESK).to_string());
+    let hash = format!("0x{}", "aa".repeat(32));
+    let before = chain.balance(&buyer);
+    exec(&mut chain, verifier, 0, json!({"settle": {"trade_id": 1, "tx_hash": hash}}));
+    assert_eq!(chain.balance(&buyer), before + 10 * ONE_REESK - FIXED_FEE);
+    assert_eq!(chain.query(&c, json!({"payment": {"chain_id": 56, "tx_hash": hash}}))["trade_id"], 1);
+
+    chain.time_secs += 10;
+    exec(&mut chain, buyer, 0, open(1));
+    exec(&mut chain, seller, 0, json!({"close_offer": {"offer_id": 1}}));
+    chain.time_secs += 1300;
+    exec(&mut chain, verifier, 0, json!({"expire": {"trade_id": 2}}));
+    let offers = chain.query(&c, json!({"offers": {"asset": null, "seller": null, "before": null, "limit": 30}}));
+    assert_eq!(offers["offers"].as_array().unwrap().len(), 4);
+    let mine = chain.query(&c, json!({"trades_by_account": {"account": addr(buyer), "limit": 30}}));
+    assert_eq!(mine["trades"][0]["status"], "refunded");
+    assert_eq!(chain.balance(&c), 400 * ONE_REESK);
+}

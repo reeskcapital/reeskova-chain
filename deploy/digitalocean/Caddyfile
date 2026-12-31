@@ -46,6 +46,15 @@
 		}
 	}
 
+	# Verificador del P2P automático (perfil `p2p` de docker compose).
+	@p2p_auto path /p2p-auto /p2p-auto/*
+	handle @p2p_auto {
+		request_body {
+			max_size 8KB
+		}
+		reverse_proxy p2p-verifier:8787
+	}
+
 	handle /network* {
 		respond "not found" 404
 	}

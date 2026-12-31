@@ -37,7 +37,27 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  # Verificador del P2P automático. Solo arranca con `--profile p2p` (docs/P2P_AUTO.md).
+  p2p-verifier:
+    profiles: ["p2p"]
+    build: ../../apps/p2p-verifier
+    environment:
+      RSC_RPC_URL: http://chain:8544/rpc
+      P2P_AUTO_CONTRACT: ${P2P_AUTO_CONTRACT:-}
+      P2P_DISABLED_CHAINS: ${P2P_DISABLED_CHAINS:-}
+      EVM_RPC_1: ${EVM_RPC_1:-}
+      EVM_RPC_56: ${EVM_RPC_56:-}
+      EVM_RPC_137: ${EVM_RPC_137:-}
+      EVM_RPC_8453: ${EVM_RPC_8453:-}
+    volumes:
+      - p2p-verifier-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
 volumes:
+  p2p-verifier-data:
   chain-data:
   caddy-data:
   caddy-config:

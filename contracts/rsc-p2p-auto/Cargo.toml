@@ -1,0 +1,16 @@
+[package]
+name = "rsc-p2p-auto"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Contrato CosmWasm de P2P con pago en redes EVM y liberación automática por verificador"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+cosmwasm-std = { version = "=3.0.8", default-features = false, features = ["std", "iterator", "exports", "cosmwasm_1_2"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+thiserror = "1.0"

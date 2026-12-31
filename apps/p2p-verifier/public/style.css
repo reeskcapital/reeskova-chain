@@ -1,0 +1,21 @@
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-height: 100vh; background: #0b0616; color: #f4eeff; font: 16px/1.45 system-ui, -apple-system, sans-serif; display: flex; justify-content: center; padding: 24px 16px; }
+main { width: 100%; max-width: 440px; align-self: flex-start; background: #160b2b; border: 1px solid rgba(168,85,247,.4); border-radius: 20px; padding: 22px; }
+.brand { color: #c084fc; font-weight: 800; font-size: 14px; }
+h1 { font-size: 22px; margin: 8px 0; }
+p { color: rgba(233,213,255,.75); margin: 8px 0; font-size: 14px; }
+dl { margin: 16px 0; }
+dl:empty { display: none; }
+dl div { padding: 9px 0; border-top: 1px solid rgba(168,85,247,.2); }
+dt { color: rgba(233,213,255,.6); font-size: 12px; }
+dd { margin: 2px 0 0; font-weight: 700; overflow-wrap: anywhere; font-size: 14px; }
+dd.big { font-size: 22px; color: #f6c453; }
+.note { background: rgba(246,196,83,.1); border: 1px solid rgba(246,196,83,.35); border-radius: 12px; padding: 10px 12px; color: #f6dc9a; }
+.msg { color: #f4eeff; font-weight: 600; }
+.msg.err { color: #ff8a95; }
+.msg.ok { color: #3ddc97; }
+button, .back { display: block; width: 100%; margin-top: 14px; padding: 14px; border: 0; border-radius: 14px; background: linear-gradient(90deg,#7c3aed,#a855f7); color: #fff; font: inherit; font-weight: 800; text-align: center; text-decoration: none; cursor: pointer; }
+button:disabled { opacity: .55; cursor: default; }
+.back { background: transparent; border: 1px solid rgba(168,85,247,.5); }
+#link { display: block; margin-top: 12px; color: #c084fc; font-size: 14px; }
